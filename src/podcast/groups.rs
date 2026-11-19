@@ -165,10 +165,6 @@ pub fn load_groups() -> Vec<FavoriteItem> {
     load_from(&config::favorite_groups_path())
 }
 
-pub fn save_groups(items: &[FavoriteItem]) -> std::io::Result<()> {
-    save_to(&config::favorite_groups_path(), items)
-}
-
 fn load_from(path: &Path) -> Vec<FavoriteItem> {
     let Ok(text) = fs::read_to_string(path) else {
         return Vec::new();
@@ -176,6 +172,7 @@ fn load_from(path: &Path) -> Vec<FavoriteItem> {
     serde_json::from_str(&text).unwrap_or_default()
 }
 
+#[cfg(test)]
 fn save_to(path: &Path, items: &[FavoriteItem]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -254,15 +251,15 @@ pub fn group_with(
                     group: from_group,
                     index: from_index,
                 } if from_group == group => {
-                    if from_index < to { to + 1 } else { to }
+                    if from_index < to {
+                        to + 1
+                    } else {
+                        to
+                    }
                 }
                 _ => to,
             };
-            if !move_show(
-                items,
-                dragged,
-                DropSlot::InGroup { group, before },
-            ) {
+            if !move_show(items, dragged, DropSlot::InGroup { group, before }) {
                 return None;
             }
             let group = match locate(items, target) {

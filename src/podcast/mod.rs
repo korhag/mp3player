@@ -3,6 +3,7 @@
 // Purpose: Favorite shows, episode lists, and Podcast Index search.
 // ------------------------------------------------------------
 
+mod collection;
 mod download;
 mod feed;
 mod filter;
@@ -20,15 +21,18 @@ use std::time::Duration;
 use iced::widget::pane_grid;
 use serde::{Deserialize, Serialize};
 
+pub use collection::{
+    Clip, ClipRange, Collection, EpisodeKey, EpisodeSource, Item, MergeCounts, Note, NoteTarget,
+    SavedList, Transfer, modified_after,
+};
 pub use download::{download_task, episode_path, remove_download};
 pub use feed::{fetch_artwork, fetch_show};
 pub use filter::{match_score, query_words};
 pub use groups::{
     DragGesture, DragItem, DropBand, DropSlot, DropTarget, FavoriteItem, GroupChange,
-    container_index, drop_is_noop, drop_zone, forget_show, group_index_of, group_with,
-    load_groups,
-    move_group, move_group_by, move_show,
-    reconcile, remove_from_group, rename_group, save_groups, toggle_collapsed, ungroup,
+    container_index, drop_is_noop, drop_zone, forget_show, group_index_of, group_with, load_groups,
+    move_group, move_group_by, move_show, reconcile, remove_from_group, rename_group,
+    toggle_collapsed, ungroup,
 };
 pub use layout::{PodcastPane, default_panes, load_panes, save_panes};
 pub use positions::{
@@ -37,7 +41,7 @@ pub use positions::{
 };
 pub use search::{check_key, credentials, older_episodes, search, using_environment};
 pub use signup::{SignupPlace, open_signup};
-pub use store::{load_favorites, save_favorites};
+use store::load_favorites;
 
 // ------------------------------------------------------------
 // Struct: Episode
@@ -53,6 +57,7 @@ pub struct Episode {
     /// Unix seconds from the feed's pubDate. Missing on older caches.
     #[serde(default)]
     pub published_secs: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_path: Option<PathBuf>,
 }
 
@@ -97,24 +102,43 @@ pub struct Show {
     pub episodes: Vec<Episode>,
 }
 
+impl Show {
+    fn summary(&self) -> Self {
+        Self {
+            feed_url: self.feed_url.clone(),
+            title: self.title.clone(),
+            author: self.author.clone(),
+            image_url: self.image_url.clone(),
+            description: self.description.clone(),
+            episodes: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum FeedRefresh {
+    Pending,
+    Failed(String),
+}
+
 // ------------------------------------------------------------
 // Struct: PodcastState
 // Purpose: Everything the Podcasts tab draws and edits.
 // ------------------------------------------------------------
 #[derive(Debug, Clone)]
 pub struct PodcastState {
-    pub favorites: Vec<Show>,
-    pub groups: Vec<FavoriteItem>,
+    pub collection: Collection,
+    pub collection_error: Option<String>,
     pub query: String,
     pub results: Vec<Show>,
     pub selected: Option<String>,
-    pub preview: Option<Show>,
+    pub previews: HashMap<String, Show>,
+    pub refreshes: HashMap<String, FeedRefresh>,
     pub key_input: String,
     pub secret_input: String,
     pub saved_key: String,
     pub saved_secret: String,
     pub key_status: KeyStatus,
-    pub offline: bool,
     pub older_loaded: HashSet<String>,
     /// Download fraction, keyed by feed URL and episode guid.
     pub progress: HashMap<String, f32>,
@@ -134,17 +158,15 @@ pub struct PodcastState {
     pub resume_skip_sync: bool,
     /// This launch has already started the favorite refresh.
     pub startup_refresh_started: bool,
-    /// Favorite feeds still being read after connect.
-    pub refresh_pending: usize,
-    /// At least one favorite was updated in the current pass.
-    pub refresh_updated: bool,
 }
 
 impl PodcastState {
     pub fn load(key: &str, secret: &str) -> Self {
-        let favorites = load_favorites();
-        let groups = reconcile(load_groups(), &favorites);
-        let selected = favorites.first().map(|show| show.feed_url.clone());
+        let (collection, collection_error) = Collection::load();
+        let selected = collection
+            .favorites
+            .first()
+            .map(|show| show.feed_url.clone());
         let stored_key = key.trim().to_string();
         let stored_secret = secret.trim().to_string();
         let key_status = if credentials(&stored_key, &stored_secret).is_some() {
@@ -153,18 +175,18 @@ impl PodcastState {
             KeyStatus::Missing
         };
         Self {
-            favorites,
-            groups,
+            collection,
+            collection_error,
             query: String::new(),
             results: Vec::new(),
             selected,
-            preview: None,
+            previews: HashMap::new(),
+            refreshes: HashMap::new(),
             key_input: stored_key.clone(),
             secret_input: stored_secret.clone(),
             saved_key: stored_key,
             saved_secret: stored_secret,
             key_status,
-            offline: false,
             older_loaded: HashSet::new(),
             progress: HashMap::new(),
             listening: load_listening(),
@@ -179,8 +201,6 @@ impl PodcastState {
             episodes_only: false,
             resume_skip_sync: false,
             startup_refresh_started: false,
-            refresh_pending: 0,
-            refresh_updated: false,
         }
     }
 
@@ -195,24 +215,147 @@ impl PodcastState {
     //          exist for the same feed.
     // --------------------------------------------------------
     pub fn find_show(&self, feed_url: &str) -> Option<&Show> {
-        self.favorites
+        self.collection
+            .favorites
             .iter()
             .find(|show| show.feed_url == feed_url)
-            .or_else(|| {
-                self.preview
-                    .as_ref()
-                    .filter(|show| show.feed_url == feed_url)
-            })
+            .or_else(|| self.previews.get(feed_url))
+            .or_else(|| self.collection.items.show(feed_url))
+            .or_else(|| self.results.iter().find(|show| show.feed_url == feed_url))
     }
 
     pub fn is_favorite(&self, feed_url: &str) -> bool {
-        self.favorites.iter().any(|show| show.feed_url == feed_url)
+        self.collection
+            .favorites
+            .iter()
+            .any(|show| show.feed_url == feed_url)
     }
 
     pub fn favorite_mut(&mut self, feed_url: &str) -> Option<&mut Show> {
-        self.favorites
+        self.collection
+            .favorites
             .iter_mut()
             .find(|show| show.feed_url == feed_url)
+    }
+
+    pub fn find_episode(&self, key: &EpisodeKey) -> Option<(&Show, &Episode)> {
+        let show = self.find_show(&key.feed_url)?;
+        let saved = self
+            .collection
+            .items
+            .episode(key)
+            .map(|source| &source.episode);
+        let found = show
+            .episodes
+            .iter()
+            .find(|episode| episode.guid == key.guid)
+            .or_else(|| {
+                saved.and_then(|saved| {
+                    show.episodes
+                        .iter()
+                        .find(|episode| same_episode(episode, saved))
+                })
+            })
+            .or(saved)?;
+        Some((show, found))
+    }
+
+    pub fn episode_for_playback(&self, key: &EpisodeKey) -> Option<(&Show, Episode)> {
+        let (show, episode) = self.find_episode(key)?;
+        let mut episode = episode.clone();
+        if !episode.is_downloaded()
+            && let Some(saved) = self
+                .collection
+                .items
+                .matching_episode(&key.feed_url, &episode)
+            && saved.episode.is_downloaded()
+        {
+            episode.local_path = saved.episode.local_path.clone();
+        }
+        Some((show, episode))
+    }
+
+    pub fn identify_download(&self, path: &std::path::Path) -> Option<(EpisodeKey, &Episode)> {
+        self.collection
+            .favorites
+            .iter()
+            .chain(self.previews.values())
+            .find_map(|show| {
+                show.episodes
+                    .iter()
+                    .find(|episode| episode.local_path.as_deref() == Some(path))
+                    .map(|episode| (EpisodeKey::new(&show.feed_url, &episode.guid), episode))
+            })
+            .or_else(|| {
+                self.collection
+                    .items
+                    .episodes
+                    .iter()
+                    .find(|source| source.episode.local_path.as_deref() == Some(path))
+                    .map(|source| (source.key(), &source.episode))
+            })
+    }
+
+    pub fn begin_refresh(&mut self, feed_url: &str) -> bool {
+        if matches!(self.refreshes.get(feed_url), Some(FeedRefresh::Pending)) {
+            return false;
+        }
+        self.refreshes
+            .insert(feed_url.to_string(), FeedRefresh::Pending);
+        true
+    }
+
+    /// Returns whether the refresh changed the persistent collection.
+    pub fn finish_refresh(&mut self, feed_url: String, result: Result<Show, String>) -> bool {
+        if !matches!(self.refreshes.remove(&feed_url), Some(FeedRefresh::Pending)) {
+            return false;
+        }
+        let mut fresh = match result {
+            Ok(show) => show,
+            Err(error) => {
+                self.refreshes.insert(feed_url, FeedRefresh::Failed(error));
+                return false;
+            }
+        };
+        if let Some(previous) = self.find_show(&feed_url) {
+            // Keep the identity used by open menus, pending downloads, and
+            // episode bookmarks when a publisher changes a GUID.
+            let by_audio: HashMap<_, _> = previous
+                .episodes
+                .iter()
+                .map(|episode| (episode.audio_url.as_str(), episode.guid.as_str()))
+                .collect();
+            let prior_guids: HashSet<_> = previous
+                .episodes
+                .iter()
+                .map(|episode| episode.guid.as_str())
+                .collect();
+            for episode in &mut fresh.episodes {
+                if !prior_guids.contains(episode.guid.as_str())
+                    && let Some(&guid) = by_audio.get(episode.audio_url.as_str())
+                {
+                    episode.guid = guid.to_string();
+                }
+            }
+            fresh.episodes = merge_episodes(&fresh.episodes, &previous.episodes);
+            if fresh.description.is_empty() {
+                fresh.description = previous.description.clone();
+            }
+            if fresh.image_url.is_none() {
+                fresh.image_url = previous.image_url.clone();
+            }
+        }
+        let saved = self.collection.update_saved_sources(&fresh);
+        if let Some(slot) = self.favorite_mut(&feed_url) {
+            if *slot == fresh {
+                return saved;
+            }
+            *slot = fresh;
+            true
+        } else {
+            self.previews.insert(feed_url, fresh);
+            saved
+        }
     }
 
     pub fn progress_key(feed_url: &str, guid: &str) -> String {
@@ -262,9 +405,16 @@ pub fn plain_text(value: &str) -> String {
 //          older history. The result is newest first.
 // ------------------------------------------------------------
 pub fn merge_episodes(primary: &[Episode], extra: &[Episode]) -> Vec<Episode> {
-    let mut merged = primary.to_vec();
-    for episode in extra {
-        if let Some(existing) = merged.iter_mut().find(|item| same_episode(item, episode)) {
+    let mut merged = Vec::<Episode>::with_capacity(primary.len().max(extra.len()));
+    let mut by_guid = HashMap::new();
+    let mut by_audio = HashMap::new();
+    for episode in primary.iter().chain(extra) {
+        let found = by_guid
+            .get(episode.guid.as_str())
+            .or_else(|| by_audio.get(episode.audio_url.as_str()))
+            .copied();
+        let index = found.unwrap_or(merged.len());
+        if let Some(existing) = merged.get_mut(index) {
             if existing.local_path.is_none() {
                 existing.local_path = episode.local_path.clone();
             }
@@ -276,6 +426,12 @@ pub fn merge_episodes(primary: &[Episode], extra: &[Episode]) -> Vec<Episode> {
             }
         } else {
             merged.push(episode.clone());
+        }
+        if !episode.guid.is_empty() {
+            by_guid.entry(episode.guid.as_str()).or_insert(index);
+        }
+        if !episode.audio_url.is_empty() {
+            by_audio.entry(episode.audio_url.as_str()).or_insert(index);
         }
     }
     merged.sort_by(|left, right| {
@@ -341,6 +497,7 @@ fn same_episode(left: &Episode, right: &Episode) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config;
 
     fn episode(guid: &str, audio_url: &str, published: Option<i64>) -> Episode {
         Episode {
@@ -424,5 +581,90 @@ mod tests {
             "https://example.com/missing.mp3",
             learned
         ));
+    }
+
+    #[test]
+    fn overlapping_refreshes_keep_the_open_show_and_cached_downloads() {
+        config::with_test_data(|directory| {
+            let feed_a = "https://example.com/a.xml";
+            let feed_b = "https://example.com/b.xml";
+            let mut podcasts = PodcastState::load("", "");
+            let show = |feed: &str, episodes: Vec<Episode>| Show {
+                feed_url: feed.to_string(),
+                title: feed.to_string(),
+                author: String::new(),
+                image_url: None,
+                description: String::new(),
+                episodes,
+            };
+            let mut cached = episode("old", "https://example.com/a.mp3", Some(10));
+            cached.local_path = Some(directory.join("download.mp3"));
+            let newest = episode("new", "https://example.com/new.mp3", Some(20));
+            podcasts
+                .collection
+                .favorites
+                .push(show(feed_a, vec![cached.clone()]));
+            podcasts.selected = Some(feed_a.to_string());
+            assert!(podcasts.begin_refresh(feed_a));
+            assert!(!podcasts.begin_refresh(feed_a));
+            assert_eq!(podcasts.selected_show().unwrap().episodes, [cached.clone()]);
+
+            podcasts.selected = Some(feed_b.to_string());
+            podcasts.episode_filter = "keep this filter".to_string();
+            assert!(podcasts.begin_refresh(feed_b));
+            assert!(!podcasts.finish_refresh(feed_b.to_string(), Ok(show(feed_b, vec![]))));
+            let mut renamed_guid = cached.clone();
+            renamed_guid.guid = "publisher-changed-guid".to_string();
+            renamed_guid.local_path = None;
+            assert!(podcasts.finish_refresh(
+                feed_a.to_string(),
+                Ok(show(feed_a, vec![renamed_guid, newest.clone()])),
+            ));
+            assert_eq!(podcasts.selected_show().unwrap().feed_url, feed_b);
+            assert_eq!(podcasts.episode_filter, "keep this filter");
+            assert_eq!(
+                podcasts.find_show(feed_a).unwrap().episodes,
+                [newest, cached]
+            );
+        });
+    }
+
+    #[test]
+    fn failed_refresh_can_retry_and_does_not_restore_a_removed_favorite() {
+        config::with_test_data(|_| {
+            let mut podcasts = PodcastState::load("", "");
+            let feed = "https://example.com/show.xml";
+            let cached = Show {
+                feed_url: feed.to_string(),
+                title: "Old cache".to_string(),
+                author: String::new(),
+                image_url: None,
+                description: String::new(),
+                episodes: vec![episode("old", "https://example.com/old.mp3", Some(10))],
+            };
+            podcasts.collection.favorites.push(cached.clone());
+            podcasts.selected = Some(feed.to_string());
+            assert!(podcasts.begin_refresh(feed));
+            assert!(!podcasts.finish_refresh(feed.to_string(), Err("Offline".to_string())));
+            assert!(
+                matches!(podcasts.refreshes.get(feed), Some(FeedRefresh::Failed(error)) if error == "Offline")
+            );
+            assert_eq!(podcasts.selected_show(), Some(&cached));
+
+            assert!(podcasts.begin_refresh(feed));
+            let removed = podcasts.collection.favorites.pop().unwrap();
+            podcasts.previews.insert(feed.to_string(), removed);
+            let fresh = Show {
+                title: "Refreshed preview".to_string(),
+                episodes: vec![],
+                ..cached.clone()
+            };
+            assert!(!podcasts.finish_refresh(feed.to_string(), Ok(fresh)));
+            assert!(!podcasts.refreshes.contains_key(feed));
+            assert!(!podcasts.is_favorite(feed));
+            let preview = podcasts.selected_show().unwrap();
+            assert_eq!(preview.title, "Refreshed preview");
+            assert_eq!(preview.episodes, cached.episodes);
+        });
     }
 }

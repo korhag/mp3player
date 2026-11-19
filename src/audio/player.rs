@@ -133,8 +133,8 @@ impl AudioHandle {
         }
     }
 
-    pub fn play(&self, path: PathBuf, start_at: Duration) {
-        let _ = self.tx.send(Command::Play { path, start_at });
+    pub fn play(&self, path: PathBuf, start_at: Duration) -> bool {
+        self.tx.send(Command::Play { path, start_at }).is_ok()
     }
 
     pub fn play_stream(&self, url: String, start_at: Duration) {

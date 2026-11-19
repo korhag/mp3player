@@ -49,6 +49,7 @@ pub enum Tab {
     #[default]
     Library,
     Podcasts,
+    Saved,
     Settings,
 }
 

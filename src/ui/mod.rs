@@ -13,6 +13,7 @@ mod podcast_panes;
 mod podcasts_view;
 mod pointer;
 mod queue_view;
+mod saved_view;
 mod settings_view;
 mod tabs;
 mod update_prompt;
@@ -30,9 +31,6 @@ use crate::theme;
 // ------------------------------------------------------------
 pub fn view(state: &State) -> Element<'_, Message> {
     let palette = state.theme_id.palette();
-    let snapshot = state.audio.snapshot();
-    let playing = snapshot.active && !snapshot.paused;
-
     let body = match state.tab {
         Tab::Library => row![
             playlists_view::view(
@@ -52,26 +50,14 @@ pub fn view(state: &State) -> Element<'_, Message> {
         .height(Length::Fill)
         .into(),
         Tab::Podcasts => podcasts_view::view(state, palette),
+        Tab::Saved => saved_view::view(state, palette),
         Tab::Settings => settings_view::view(state, palette),
     };
 
     let page = column![
         tabs::view(state.tab, state.theme_id, palette),
         body,
-        controls::view(
-            state.queue.current(),
-            state.cover.as_ref(),
-            state.position,
-            state.seek_drag,
-            state.volume,
-            state.skip_back_secs,
-            state.skip_forward_secs,
-            playing,
-            snapshot.loading,
-            state.queue.shuffle_enabled(),
-            state.queue.repeat_mode(),
-            palette,
-        ),
+        controls::view(state, palette),
         footer::view(&state.status, state.theme_id, palette),
     ]
     .spacing(12)
@@ -92,6 +78,9 @@ pub fn view(state: &State) -> Element<'_, Message> {
     }
     if state.menu.is_some() {
         layers.push(context_menu::layer(state, palette));
+    }
+    if state.saved.dialog.is_some() {
+        layers.push(saved_view::dialog(state, palette));
     }
     if state.update_offer.is_some() {
         layers.push(update_prompt::layer(state, palette));

@@ -27,6 +27,7 @@ pub fn view(selected: Tab, theme_id: ThemeId, palette: AppPalette) -> Element<'s
         row![
             tab("Library", Tab::Library, selected, palette),
             tab("Podcasts", Tab::Podcasts, selected, palette),
+            tab("Saved", Tab::Saved, selected, palette),
             tab("Settings", Tab::Settings, selected, palette),
         ]
         .spacing(8),

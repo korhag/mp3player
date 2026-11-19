@@ -7,6 +7,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-18
+
+### Added
+
+- Star podcast episodes and browse your saved shows, episodes, clips, notes, and named lists in the Saved tab.
+- Mark a podcast clip while listening, add notes to clips or whole episodes, and export clips as MP3 files.
+- Export, append, and import Soundkeep JSON for selected items, named lists, and the whole collection.
+
+### Changed
+
+- Opening a podcast refreshes its episodes from RSS and keeps cached episodes available if the refresh fails.
+
 ## [0.1.14] - 2026-11-04
 
 ### Added

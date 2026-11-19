@@ -14,10 +14,6 @@ pub fn load_favorites() -> Vec<Show> {
     load_from(&config::favorites_path())
 }
 
-pub fn save_favorites(shows: &[Show]) -> std::io::Result<()> {
-    save_to(&config::favorites_path(), shows)
-}
-
 fn load_from(path: &Path) -> Vec<Show> {
     let Ok(text) = fs::read_to_string(path) else {
         return Vec::new();
@@ -39,6 +35,7 @@ fn load_from(path: &Path) -> Vec<Show> {
     shows
 }
 
+#[cfg(test)]
 fn save_to(path: &Path, shows: &[Show]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;

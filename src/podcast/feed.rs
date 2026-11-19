@@ -16,6 +16,7 @@ pub async fn fetch_show(feed_url: String) -> Result<Show, String> {
     let client = http_client()?;
     let response = client
         .get(&feed_url)
+        .header(reqwest::header::CACHE_CONTROL, "no-cache")
         .send()
         .await
         .map_err(|error| format!("Could not read the feed: {error}"))?;

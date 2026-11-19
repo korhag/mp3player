@@ -21,6 +21,10 @@ pub(crate) const MISSING_HINT: &str = "File not found - right-click > Locate fil
 impl State {
     pub(crate) fn on_tick(&mut self) -> Task<Message> {
         let snapshot = self.audio.snapshot();
+        if self.saved.playback.is_some() {
+            self.update_clip_playback(&snapshot);
+            return Task::none();
+        }
         if self.seek_drag.is_none() {
             self.position = self.reported_position(snapshot.position);
         }
@@ -51,6 +55,10 @@ impl State {
 
     pub(crate) fn toggle_play(&mut self) -> Task<Message> {
         let snapshot = self.audio.snapshot();
+        if self.saved.playback.is_some() {
+            self.toggle_clip_playback(&snapshot);
+            return Task::none();
+        }
         if snapshot.loading {
             return Task::none();
         }
@@ -80,6 +88,10 @@ impl State {
     }
 
     pub(crate) fn skip_previous(&mut self) -> Task<Message> {
+        if self.saved.playback.is_some() {
+            self.start_clip_file();
+            return Task::none();
+        }
         match self.queue.go_previous(self.position) {
             Step::Play => self.start_current(),
             Step::Restart => {
@@ -117,6 +129,18 @@ impl State {
     }
 
     fn begin_playback(&mut self, resume: bool) -> Task<Message> {
+        self.saved.playback = None;
+        if let Some(track) = self.queue.current_mut()
+            && track.podcast_episode.is_none()
+            && !track.path.as_os_str().is_empty()
+            && let Some((key, episode)) = self.podcasts.identify_download(&track.path)
+        {
+            track.podcast_episode = Some(key);
+            track.stream_url = Some(episode.audio_url.clone());
+            if track.duration.is_zero() {
+                track.duration = episode.duration();
+            }
+        }
         let next_url = self
             .queue
             .current()
@@ -189,8 +213,10 @@ impl State {
         self.resume_url = None;
         self.resume_hold = None;
         self.audio.stop();
+        self.saved.playback = None;
         self.end_armed = false;
         self.position = Duration::ZERO;
+        self.seek_drag = None;
     }
 
     pub(crate) fn release_seek(&mut self) -> Task<Message> {
@@ -254,8 +280,11 @@ impl State {
 
     pub(crate) fn seek_by(&mut self, delta: f32) -> Task<Message> {
         let total = self
-            .queue
-            .current()
+            .saved
+            .playback
+            .as_ref()
+            .map(|playback| &playback.track)
+            .or_else(|| self.queue.current())
             .map(|track| track.duration.as_secs_f32())
             .unwrap_or(0.0);
         let next = crate::util::skip_target(self.position.as_secs_f32(), delta, total);

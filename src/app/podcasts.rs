@@ -12,8 +12,8 @@ use iced::widget::pane_grid;
 
 use crate::library::Track;
 use crate::podcast::{
-    self, DragGesture, DragItem, DropSlot, DropTarget, Episode, FavoriteItem, GroupChange,
-    KeyStatus, Show,
+    self, DragGesture, DragItem, DropSlot, DropTarget, Episode, EpisodeKey, FavoriteItem,
+    GroupChange, KeyStatus, Show,
 };
 
 use super::Message;
@@ -25,11 +25,10 @@ pub enum PodcastMessage {
     Search,
     SearchFinished(Result<Vec<Show>, String>),
     FeedFinished {
+        feed_url: String,
         result: Result<Show, String>,
-        preview: bool,
     },
     OpenShow(String),
-    PreviewShow(String),
     RefreshShow(String),
     ToggleFavorite(String),
     RemoveShow(String),
@@ -38,7 +37,6 @@ pub enum PodcastMessage {
     SaveKeys,
     CheckKey,
     KeyChecked(KeyStatus),
-    FavoriteRefreshed(Result<Show, String>),
     OpenSignup,
     LoadOlder(String),
     OlderLoaded {
@@ -80,8 +78,16 @@ pub enum PodcastMessage {
         feed_url: String,
         guid: String,
     },
-    DragPressed { item: DragItem, x: f32, y: f32 },
-    DragTarget { target: DropTarget, x: f32, y: f32 },
+    DragPressed {
+        item: DragItem,
+        x: f32,
+        y: f32,
+    },
+    DragTarget {
+        target: DropTarget,
+        x: f32,
+        y: f32,
+    },
     DragReleased,
     ToggleGroup(usize),
     StartGroupRename(usize),
@@ -122,7 +128,6 @@ impl State {
             PodcastMessage::SearchFinished(result) => {
                 match result {
                     Ok(shows) => {
-                        self.podcasts.offline = false;
                         self.podcasts.key_status = KeyStatus::Valid;
                         self.status = if shows.is_empty() {
                             "No shows matched that search.".to_string()
@@ -140,11 +145,14 @@ impl State {
                 }
                 Task::none()
             }
-            PodcastMessage::FeedFinished { result, preview } => {
-                if preview {
-                    self.store_preview(result)
+            PodcastMessage::FeedFinished { feed_url, result } => {
+                if self.podcasts.finish_refresh(feed_url.clone(), result) {
+                    self.remember_collection();
+                }
+                if self.podcasts.selected.as_deref() == Some(feed_url.as_str()) {
+                    self.artwork_for(&feed_url)
                 } else {
-                    self.store_feed(result)
+                    Task::none()
                 }
             }
             PodcastMessage::OpenShow(feed_url) => {
@@ -152,11 +160,9 @@ impl State {
                 self.podcasts.drop_target = None;
                 self.open_show(feed_url)
             }
-            PodcastMessage::PreviewShow(feed_url) => self.preview_show(feed_url),
             PodcastMessage::RefreshShow(feed_url) => {
                 self.menu = None;
-                self.status = "Reading the feed...".to_string();
-                fetch_feed(feed_url, false)
+                self.refresh_feed(feed_url)
             }
             PodcastMessage::ToggleFavorite(feed_url) => self.toggle_favorite(feed_url),
             PodcastMessage::RemoveShow(feed_url) => self.remove_show(feed_url),
@@ -184,7 +190,6 @@ impl State {
                     Task::none()
                 }
             }
-            PodcastMessage::FavoriteRefreshed(result) => self.store_favorite_refresh(result),
             PodcastMessage::OpenSignup => {
                 self.status = match podcast::open_signup() {
                     Ok(podcast::SignupPlace::Window) => {
@@ -252,7 +257,11 @@ impl State {
             }
             PodcastMessage::SetEpisodesOnly(episodes_only) => {
                 self.podcasts.episodes_only = episodes_only;
-                Task::none()
+                if episodes_only {
+                    self.refresh_open_show()
+                } else {
+                    Task::none()
+                }
             }
             PodcastMessage::SelectEpisode { feed_url, guid } => {
                 self.podcasts.selected_episode = Some((feed_url, guid));
@@ -276,13 +285,15 @@ impl State {
             }
             PodcastMessage::DragReleased => self.release_drag(),
             PodcastMessage::ToggleGroup(index) => {
-                podcast::toggle_collapsed(&mut self.podcasts.groups, index);
-                self.remember_groups();
+                podcast::toggle_collapsed(&mut self.podcasts.collection.groups, index);
+                self.remember_collection();
                 Task::none()
             }
             PodcastMessage::StartGroupRename(index) => {
                 self.menu = None;
-                if let Some(FavoriteItem::Group { name, .. }) = self.podcasts.groups.get(index) {
+                if let Some(FavoriteItem::Group { name, .. }) =
+                    self.podcasts.collection.groups.get(index)
+                {
                     self.podcasts.group_rename_text = name.clone();
                     self.podcasts.rename_group = Some(index);
                 }
@@ -295,8 +306,8 @@ impl State {
             PodcastMessage::ConfirmGroupRename => {
                 if let Some(index) = self.podcasts.rename_group.take() {
                     let name = self.podcasts.group_rename_text.clone();
-                    if podcast::rename_group(&mut self.podcasts.groups, index, &name) {
-                        self.remember_groups();
+                    if podcast::rename_group(&mut self.podcasts.collection.groups, index, &name) {
+                        self.remember_collection();
                     }
                 }
                 Task::none()
@@ -307,22 +318,22 @@ impl State {
             }
             PodcastMessage::Ungroup(index) => {
                 self.menu = None;
-                if podcast::ungroup(&mut self.podcasts.groups, index) {
-                    self.remember_groups();
+                if podcast::ungroup(&mut self.podcasts.collection.groups, index) {
+                    self.remember_collection();
                 }
                 Task::none()
             }
             PodcastMessage::MoveGroup { index, delta } => {
                 self.menu = None;
-                if podcast::move_group_by(&mut self.podcasts.groups, index, delta) {
-                    self.remember_groups();
+                if podcast::move_group_by(&mut self.podcasts.collection.groups, index, delta) {
+                    self.remember_collection();
                 }
                 Task::none()
             }
             PodcastMessage::RemoveFromGroup(feed_url) => {
                 self.menu = None;
-                if podcast::remove_from_group(&mut self.podcasts.groups, &feed_url) {
-                    self.remember_groups();
+                if podcast::remove_from_group(&mut self.podcasts.collection.groups, &feed_url) {
+                    self.remember_collection();
                 }
                 Task::none()
             }
@@ -384,27 +395,36 @@ impl State {
     fn search_or_preview(&mut self) -> Task<Message> {
         let query = self.podcasts.query.trim().to_string();
         if let Some(url) = podcast::feed_url(&query) {
-            self.status = "Reading the feed...".to_string();
-            return fetch_feed(url, true);
+            return self.open_show(url);
         }
         self.search_shows()
     }
 
     fn open_show(&mut self, feed_url: String) -> Task<Message> {
         self.menu = None;
-        self.podcasts.selected = Some(feed_url.clone());
-        self.podcasts.episode_filter.clear();
-        self.podcasts.selected_episode = None;
-        self.artwork_for(&feed_url)
+        if self.podcasts.selected.as_deref() != Some(feed_url.as_str()) {
+            self.podcasts.selected = Some(feed_url.clone());
+            self.podcasts.episode_filter.clear();
+            self.podcasts.selected_episode = None;
+        }
+        let artwork = self.artwork_for(&feed_url);
+        Task::batch([artwork, self.refresh_feed(feed_url)])
     }
 
-    fn preview_show(&mut self, feed_url: String) -> Task<Message> {
-        self.menu = None;
-        if self.podcasts.is_favorite(&feed_url) {
-            return self.open_show(feed_url);
+    pub(crate) fn refresh_open_show(&mut self) -> Task<Message> {
+        match self.podcasts.selected.clone() {
+            Some(feed_url) => self.refresh_feed(feed_url),
+            None => Task::none(),
         }
-        self.status = "Reading the feed...".to_string();
-        fetch_feed(feed_url, true)
+    }
+
+    fn refresh_feed(&mut self, feed_url: String) -> Task<Message> {
+        if !self.podcasts.begin_refresh(&feed_url) {
+            return Task::none();
+        }
+        Task::perform(podcast::fetch_show(feed_url.clone()), move |result| {
+            Message::Podcast(PodcastMessage::FeedFinished { feed_url, result })
+        })
     }
 
     fn artwork_for(&mut self, feed_url: &str) -> Task<Message> {
@@ -417,76 +437,47 @@ impl State {
     }
 
     fn toggle_favorite(&mut self, feed_url: String) -> Task<Message> {
+        self.menu = None;
         if self.podcasts.is_favorite(&feed_url) {
             return self.remove_show(feed_url);
         }
-        let Some(show) = self
-            .podcasts
-            .preview
-            .clone()
-            .filter(|show| show.feed_url == feed_url)
-        else {
-            self.status = "Reading the feed...".to_string();
-            return fetch_feed(feed_url, false);
+        let Some(show) = self.podcasts.find_show(&feed_url).cloned() else {
+            return Task::none();
         };
-        self.podcasts.favorites.insert(0, show);
-        self.podcasts
+        let mut collection = self.podcasts.collection.clone();
+        collection.favorites.insert(0, show);
+        collection
             .groups
             .insert(0, FavoriteItem::Show(feed_url.clone()));
-        self.podcasts.groups = podcast::reconcile(
-            std::mem::take(&mut self.podcasts.groups),
-            &self.podcasts.favorites,
-        );
-        if self
-            .podcasts
-            .preview
-            .as_ref()
-            .map(|show| show.feed_url.as_str())
-            == Some(feed_url.as_str())
-        {
-            self.podcasts.preview = None;
+        if !self.commit_collection(collection) {
+            return Task::none();
         }
-        self.podcasts.selected = Some(feed_url);
-        self.remember_favorites();
-        self.remember_groups();
+        self.podcasts.previews.remove(&feed_url);
         self.status = "Added to favorites.".to_string();
-        Task::none()
+        if self.tab == super::Tab::Podcasts {
+            self.open_show(feed_url)
+        } else {
+            self.refresh_feed(feed_url)
+        }
     }
 
     fn remove_show(&mut self, feed_url: String) -> Task<Message> {
         self.menu = None;
-        let already_preview = self
-            .podcasts
-            .preview
-            .as_ref()
-            .is_some_and(|show| show.feed_url == feed_url);
-        if self.podcasts.selected.as_deref() == Some(feed_url.as_str())
-            && !already_preview
-            && let Some(show) = self
-                .podcasts
-                .favorites
-                .iter()
-                .find(|show| show.feed_url == feed_url)
-                .cloned()
-        {
-            self.podcasts.preview = Some(show);
-        }
-        self.podcasts
+        let mut collection = self.podcasts.collection.clone();
+        let Some(index) = collection
             .favorites
-            .retain(|show| show.feed_url != feed_url);
-        podcast::forget_show(&mut self.podcasts.groups, &feed_url);
-        if self.podcasts.selected.as_deref() == Some(feed_url.as_str())
-            && self.podcasts.find_show(&feed_url).is_none()
-        {
-            self.podcasts.selected = self
-                .podcasts
-                .favorites
-                .first()
-                .map(|show| show.feed_url.clone());
+            .iter()
+            .position(|show| show.feed_url == feed_url)
+        else {
+            return Task::none();
+        };
+        let show = collection.favorites.remove(index);
+        collection.update_saved_sources(&show);
+        podcast::forget_show(&mut collection.groups, &feed_url);
+        if self.commit_collection(collection) {
+            self.podcasts.previews.insert(feed_url, show);
+            self.status = "Removed the show from favorites.".to_string();
         }
-        self.remember_favorites();
-        self.remember_groups();
-        self.status = "Removed the show from favorites.".to_string();
         Task::none()
     }
 
@@ -494,7 +485,7 @@ impl State {
         match target {
             DropTarget::OnShow(other) => other == feed_url,
             DropTarget::Slot(slot) => {
-                podcast::drop_is_noop(&self.podcasts.groups, feed_url, *slot)
+                podcast::drop_is_noop(&self.podcasts.collection.groups, feed_url, *slot)
             }
             DropTarget::OnGroup(_) => false,
         }
@@ -518,13 +509,13 @@ impl State {
             return Task::none();
         };
         if let DragItem::Show(feed_url) = &gesture.item
-            && self.drop_opens_show(&feed_url, &target)
+            && self.drop_opens_show(feed_url, &target)
         {
             return self.open_show(feed_url.clone());
         }
         let changed = match (gesture.item, target) {
             (DragItem::Show(feed), DropTarget::OnShow(other)) => {
-                match podcast::group_with(&mut self.podcasts.groups, &feed, &other) {
+                match podcast::group_with(&mut self.podcasts.collection.groups, &feed, &other) {
                     Some(GroupChange::Created(index)) => {
                         self.podcasts.group_rename_text = "New group".to_string();
                         self.podcasts.rename_group = Some(index);
@@ -535,14 +526,20 @@ impl State {
                 }
             }
             (DragItem::Show(feed), DropTarget::OnGroup(index)) => {
-                let Some(before) = self.podcasts.groups.get(index).and_then(|item| match item {
-                    FavoriteItem::Group { shows, .. } => Some(shows.len()),
-                    FavoriteItem::Show(_) => None,
-                }) else {
+                let Some(before) =
+                    self.podcasts
+                        .collection
+                        .groups
+                        .get(index)
+                        .and_then(|item| match item {
+                            FavoriteItem::Group { shows, .. } => Some(shows.len()),
+                            FavoriteItem::Show(_) => None,
+                        })
+                else {
                     return Task::none();
                 };
                 podcast::move_show(
-                    &mut self.podcasts.groups,
+                    &mut self.podcasts.collection.groups,
                     &feed,
                     DropSlot::InGroup {
                         group: index,
@@ -551,24 +548,33 @@ impl State {
                 )
             }
             (DragItem::Show(feed), DropTarget::Slot(slot)) => {
-                podcast::move_show(&mut self.podcasts.groups, &feed, slot)
+                podcast::move_show(&mut self.podcasts.collection.groups, &feed, slot)
             }
             (DragItem::Group(index), DropTarget::Slot(slot)) => {
-                podcast::move_group(&mut self.podcasts.groups, index, slot)
+                podcast::move_group(&mut self.podcasts.collection.groups, index, slot)
             }
             (DragItem::Group(index), DropTarget::OnGroup(other)) if index != other => {
-                podcast::move_group(&mut self.podcasts.groups, index, DropSlot::Before(other))
+                podcast::move_group(
+                    &mut self.podcasts.collection.groups,
+                    index,
+                    DropSlot::Before(other),
+                )
             }
             (DragItem::Group(index), DropTarget::OnShow(feed)) => {
-                let Some(at) = podcast::container_index(&self.podcasts.groups, &feed) else {
+                let Some(at) = podcast::container_index(&self.podcasts.collection.groups, &feed)
+                else {
                     return Task::none();
                 };
-                podcast::move_group(&mut self.podcasts.groups, index, DropSlot::Before(at))
+                podcast::move_group(
+                    &mut self.podcasts.collection.groups,
+                    index,
+                    DropSlot::Before(at),
+                )
             }
             _ => false,
         };
         if changed {
-            self.remember_groups();
+            self.remember_collection();
         }
         Task::none()
     }
@@ -627,66 +633,16 @@ impl State {
         self.podcasts.startup_refresh_started = true;
         let feeds: Vec<String> = self
             .podcasts
+            .collection
             .favorites
             .iter()
             .map(|show| show.feed_url.clone())
             .collect();
-        if feeds.is_empty() {
-            return Task::none();
-        }
-        self.podcasts.refresh_pending = feeds.len();
-        self.podcasts.refresh_updated = false;
-        self.status = CHECKING_FAVORITES.to_string();
-        Task::batch(feeds.into_iter().map(|feed_url| {
-            Task::perform(podcast::fetch_show(feed_url), |result| {
-                Message::Podcast(PodcastMessage::FavoriteRefreshed(result))
-            })
-        }))
-    }
-
-    // --------------------------------------------------------
-    // Method: store_favorite_refresh
-    // Purpose: Merges one refreshed feed into its favorite slot.
-    //          The open show, filter, and groups stay as they are.
-    //          A missing show or a failed feed is skipped.
-    // --------------------------------------------------------
-    fn store_favorite_refresh(&mut self, result: Result<Show, String>) -> Task<Message> {
-        if self.podcasts.refresh_pending > 0 {
-            self.podcasts.refresh_pending -= 1;
-        }
-        if let Ok(fresh) = result
-            && self.merge_favorite(fresh)
-        {
-            self.podcasts.refresh_updated = true;
-        }
-        if self.podcasts.refresh_pending == 0 && self.podcasts.refresh_updated {
-            self.podcasts.offline = false;
-            self.status = "Episodes updated.".to_string();
-            self.remember_favorites();
-        } else if self.podcasts.refresh_pending == 0 && self.status == CHECKING_FAVORITES {
-            self.status.clear();
-        }
-        Task::none()
-    }
-
-    // --------------------------------------------------------
-    // Method: merge_favorite
-    // Purpose: Writes a fresh feed into the favorite that is still
-    //          in the list. Returns false when that show is gone.
-    // --------------------------------------------------------
-    fn merge_favorite(&mut self, fresh: Show) -> bool {
-        let Some(slot) = self.podcasts.favorite_mut(&fresh.feed_url) else {
-            return false;
-        };
-        let saved = slot.episodes.clone();
-        let description = slot.description.clone();
-        let mut fresh = fresh;
-        fresh.episodes = podcast::merge_episodes(&fresh.episodes, &saved);
-        if fresh.description.is_empty() {
-            fresh.description = description;
-        }
-        *slot = fresh;
-        true
+        Task::batch(
+            feeds
+                .into_iter()
+                .map(|feed_url| self.refresh_feed(feed_url)),
+        )
     }
 
     fn start_key_check(&mut self) -> Task<Message> {
@@ -746,12 +702,13 @@ impl State {
         let added = show.episodes.len().saturating_sub(before);
         self.podcasts.older_loaded.insert(feed_url);
         self.podcasts.key_status = KeyStatus::Valid;
-        self.remember_favorites();
-        self.status = if added == 0 {
-            "Podcast Index has no older episodes for this show.".to_string()
-        } else {
-            format!("Added {added} older episodes")
-        };
+        if self.remember_collection() {
+            self.status = if added == 0 {
+                "Podcast Index has no older episodes for this show.".to_string()
+            } else {
+                format!("Added {added} older episodes")
+            };
+        }
         Task::none()
     }
 
@@ -771,94 +728,7 @@ impl State {
         })
     }
 
-    fn store_preview(&mut self, result: Result<Show, String>) -> Task<Message> {
-        let fresh = match result {
-            Ok(show) => show,
-            Err(error) => {
-                self.status = error;
-                return Task::none();
-            }
-        };
-        if self.podcasts.is_favorite(&fresh.feed_url) {
-            return self.store_feed(Ok(fresh));
-        }
-        let artwork = fresh.image_url.clone().unwrap_or_default();
-        let feed_url = fresh.feed_url.clone();
-        self.podcasts.selected = Some(feed_url);
-        self.podcasts.episode_filter.clear();
-        self.podcasts.selected_episode = None;
-        self.podcasts.preview = Some(fresh);
-        self.podcasts.offline = false;
-        self.status = "Showing episodes. Favorite the show to keep them.".to_string();
-        self.request_artwork(artwork)
-    }
-
-    fn store_feed(&mut self, result: Result<Show, String>) -> Task<Message> {
-        let fresh = match result {
-            Ok(show) => show,
-            Err(error) => {
-                if !self.podcasts.favorites.is_empty() {
-                    self.podcasts.offline = true;
-                    self.status = "Offline - showing saved episodes".to_string();
-                } else {
-                    self.status = error;
-                }
-                return Task::none();
-            }
-        };
-        let previous = self
-            .podcasts
-            .favorites
-            .iter()
-            .find(|show| show.feed_url == fresh.feed_url)
-            .cloned();
-        let mut fresh = fresh;
-        let extra = previous
-            .as_ref()
-            .map(|show| show.episodes.clone())
-            .unwrap_or_default();
-        fresh.episodes = podcast::merge_episodes(&fresh.episodes, &extra);
-        if fresh.description.is_empty()
-            && let Some(previous) = &previous
-        {
-            fresh.description = previous.description.clone();
-        }
-        let artwork = fresh.image_url.clone().unwrap_or_default();
-        let feed_url = fresh.feed_url.clone();
-        let inserted = if let Some(slot) = self.podcasts.favorite_mut(&feed_url) {
-            *slot = fresh;
-            false
-        } else {
-            self.podcasts.favorites.insert(0, fresh);
-            true
-        };
-        if inserted {
-            self.podcasts
-                .groups
-                .insert(0, FavoriteItem::Show(feed_url.clone()));
-            self.podcasts.groups = podcast::reconcile(
-                std::mem::take(&mut self.podcasts.groups),
-                &self.podcasts.favorites,
-            );
-            self.remember_groups();
-        }
-        if self
-            .podcasts
-            .preview
-            .as_ref()
-            .is_some_and(|show| show.feed_url == feed_url)
-        {
-            self.podcasts.preview = None;
-        }
-        self.podcasts.selected = Some(feed_url);
-        self.podcasts.episode_filter.clear();
-        self.podcasts.offline = false;
-        self.remember_favorites();
-        self.status = "Episodes updated.".to_string();
-        self.request_artwork(artwork)
-    }
-
-    fn play_episode(
+    pub(super) fn play_episode(
         &mut self,
         feed_url: &str,
         guid: &str,
@@ -895,11 +765,22 @@ impl State {
             self.persist();
             return Task::none();
         }
-        if self.same_as_current(&track) {
+        if self.same_as_current(&track) && self.saved.playback.is_none() {
+            if track.plays_from_file()
+                && !self.audio.snapshot().active
+                && let Some(current) = self.queue.current_mut()
+            {
+                *current = track;
+            }
             return self.replay_current(from_start);
         }
         if let Some(index) = queue_index(&self.queue, &track) {
             let _ = self.queue.select_display(index);
+            if track.plays_from_file()
+                && let Some(current) = self.queue.current_mut()
+            {
+                *current = track;
+            }
             return if from_start {
                 self.start_from_beginning()
             } else {
@@ -953,6 +834,7 @@ impl State {
         }
         let Some(show) = self
             .podcasts
+            .collection
             .favorites
             .iter()
             .find(|show| show.feed_url == feed_url)
@@ -987,16 +869,43 @@ impl State {
         self.podcasts.progress.remove(&key);
         match result {
             Ok(path) => {
-                if let Some(show) = self.podcasts.favorite_mut(&feed_url)
+                let episode_key = EpisodeKey::new(&feed_url, &guid);
+                let saved_key =
+                    self.podcasts
+                        .find_episode(&episode_key)
+                        .and_then(|(_, episode)| {
+                            self.podcasts
+                                .collection
+                                .items
+                                .matching_episode(&feed_url, episode)
+                                .map(podcast::EpisodeSource::key)
+                        });
+                let show = if self.podcasts.is_favorite(&feed_url) {
+                    self.podcasts.favorite_mut(&feed_url)
+                } else {
+                    self.podcasts.previews.get_mut(&feed_url)
+                };
+                if let Some(show) = show
                     && let Some(episode) = show
                         .episodes
                         .iter_mut()
                         .find(|episode| episode.guid == guid)
                 {
-                    episode.local_path = Some(path);
+                    episode.local_path = Some(path.clone());
                 }
-                self.remember_favorites();
-                self.status = "Download finished.".to_string();
+                if let Some(source) = self
+                    .podcasts
+                    .collection
+                    .items
+                    .episodes
+                    .iter_mut()
+                    .find(|source| saved_key.as_ref() == Some(&source.key()))
+                {
+                    source.episode.local_path = Some(path);
+                }
+                if self.remember_collection() {
+                    self.status = "Download finished.".to_string();
+                }
             }
             Err(error) => self.status = error,
         }
@@ -1004,25 +913,40 @@ impl State {
     }
 
     fn remove_download(&mut self, feed_url: &str, guid: &str) {
-        let Some(show) = self.podcasts.favorite_mut(feed_url) else {
+        let key = EpisodeKey::new(feed_url, guid);
+        let Some((_, source)) = self.podcasts.episode_for_playback(&key) else {
             return;
         };
-        let Some(episode) = show
-            .episodes
-            .iter_mut()
-            .find(|episode| episode.guid == guid)
-        else {
-            return;
-        };
-        if let Some(path) = episode.local_path.clone()
-            && let Err(error) = podcast::remove_download(&path)
+        if let Some(path) = source.local_path.as_ref()
+            && let Err(error) = podcast::remove_download(path)
         {
             self.status = format!("Could not remove the download: {error}");
             return;
         }
-        episode.local_path = None;
-        self.remember_favorites();
-        self.status = "Removed the download.".to_string();
+        if let Some(show) = self.podcasts.favorite_mut(feed_url)
+            && let Some(episode) = show
+                .episodes
+                .iter_mut()
+                .find(|episode| episode.guid == guid)
+        {
+            episode.local_path = None;
+        }
+        for saved in self
+            .podcasts
+            .collection
+            .items
+            .episodes
+            .iter_mut()
+            .filter(|saved| {
+                saved.feed_url == feed_url
+                    && (saved.episode.audio_url == source.audio_url || saved.episode.guid == guid)
+            })
+        {
+            saved.episode.local_path = None;
+        }
+        if self.remember_collection() {
+            self.status = "Removed the download.".to_string();
+        }
     }
 
     // --------------------------------------------------------
@@ -1046,24 +970,51 @@ impl State {
         let Some(url) = url else {
             return;
         };
-        let saved = podcast::store_learned_duration(&mut self.podcasts.favorites, &url, learned);
-        if let Some(preview) = self.podcasts.preview.as_mut() {
+        let mut saved =
+            podcast::store_learned_duration(&mut self.podcasts.collection.favorites, &url, learned);
+        for source in self
+            .podcasts
+            .collection
+            .items
+            .episodes
+            .iter_mut()
+            .filter(|source| source.episode.audio_url == url && source.episode.duration_secs == 0)
+        {
+            source.episode.duration_secs = secs;
+            saved = true;
+        }
+        for preview in self.podcasts.previews.values_mut() {
             let _ = podcast::store_learned_duration(std::slice::from_mut(preview), &url, learned);
         }
         if saved {
-            self.remember_favorites();
+            self.remember_collection();
         }
     }
 
-    fn remember_favorites(&mut self) {
-        if let Err(error) = podcast::save_favorites(&self.podcasts.favorites) {
-            self.status = format!("Could not save favorites: {error}");
+    pub(crate) fn commit_collection(&mut self, collection: podcast::Collection) -> bool {
+        if let Some(error) = &self.podcasts.collection_error {
+            self.status = error.clone();
+            return false;
         }
+        if let Err(error) = collection.save() {
+            self.status = format!("Could not save the podcast collection: {error}");
+            return false;
+        }
+        self.podcasts.collection = collection;
+        true
     }
 
-    fn remember_groups(&mut self) {
-        if let Err(error) = podcast::save_groups(&self.podcasts.groups) {
-            self.status = format!("Could not save groups: {error}");
+    fn remember_collection(&mut self) -> bool {
+        if let Some(error) = &self.podcasts.collection_error {
+            self.status = error.clone();
+            return false;
+        }
+        match self.podcasts.collection.save() {
+            Ok(()) => true,
+            Err(error) => {
+                self.status = format!("Could not save the podcast collection: {error}");
+                false
+            }
         }
     }
 
@@ -1074,22 +1025,16 @@ impl State {
     }
 }
 
-const CHECKING_FAVORITES: &str = "Checking favorites for new episodes.";
-
-fn fetch_feed(feed_url: String, preview: bool) -> Task<Message> {
-    Task::perform(podcast::fetch_show(feed_url), move |result| {
-        Message::Podcast(PodcastMessage::FeedFinished { result, preview })
-    })
-}
-
 fn episode_track(
     podcasts: &crate::podcast::PodcastState,
     feed_url: &str,
     guid: &str,
 ) -> Option<Track> {
-    let show = podcasts.find_show(feed_url)?;
-    let episode = show.episodes.iter().find(|episode| episode.guid == guid)?;
-    Some(track_for(show, episode))
+    let key = EpisodeKey::new(feed_url, guid);
+    let (show, episode) = podcasts.episode_for_playback(&key)?;
+    let mut track = track_for(show, &episode);
+    track.podcast_episode = Some(key);
+    Some(track)
 }
 
 fn queue_index(queue: &crate::queue::Queue, track: &Track) -> Option<usize> {
@@ -1101,7 +1046,12 @@ fn queue_index(queue: &crate::queue::Queue, track: &Track) -> Option<usize> {
 
 fn same_track(queued: &Track, track: &Track) -> bool {
     match (&queued.stream_url, &track.stream_url) {
-        (Some(left), Some(right)) if left == right => true,
+        (Some(left), Some(right)) if left == right => {
+            match (&queued.podcast_episode, &track.podcast_episode) {
+                (Some(left), Some(right)) => left.feed_url == right.feed_url,
+                _ => true,
+            }
+        }
         _ => !track.path.as_os_str().is_empty() && queued.path == track.path,
     }
 }

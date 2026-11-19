@@ -86,7 +86,27 @@ fn project_data_dir(organization: &str, application: &str) -> PathBuf {
 // Output: Absolute path. Created later, on first save.
 // ------------------------------------------------------------
 pub fn data_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(path) = TEST_DATA_DIR.with(|path| path.borrow().clone()) {
+        return path;
+    }
     project_data_dir("Soundkeep", application_folder())
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DATA_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_data<T>(test: impl FnOnce(&Path) -> T) -> T {
+    let directory = tempfile::tempdir().unwrap();
+    TEST_DATA_DIR.with(|slot| {
+        let previous = slot.replace(Some(directory.path().to_path_buf()));
+        let result = test(directory.path());
+        slot.replace(previous);
+        result
+    })
 }
 
 // ------------------------------------------------------------
@@ -143,6 +163,10 @@ pub fn favorites_path() -> PathBuf {
 
 pub fn favorite_groups_path() -> PathBuf {
     podcast_dir().join("favorite_groups.json")
+}
+
+pub fn collection_path() -> PathBuf {
+    podcast_dir().join("collection.json")
 }
 
 pub fn layout_path() -> PathBuf {

@@ -5,6 +5,49 @@
 
 use std::time::Duration;
 
+pub fn format_clip_time(milliseconds: u64) -> String {
+    let clock = format_time(Duration::from_millis(milliseconds));
+    if milliseconds.is_multiple_of(1000) {
+        clock
+    } else {
+        format!("{clock}.{:03}", milliseconds % 1000)
+    }
+}
+
+pub fn parse_clip_time(value: &str) -> Option<u64> {
+    fn digits(value: &str) -> Option<u64> {
+        (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| value.parse().ok())
+            .flatten()
+    }
+
+    let value = value.trim();
+    let (clock, fraction) = match value.split_once('.') {
+        Some((clock, fraction)) if (1..=3).contains(&fraction.len()) => (
+            clock,
+            digits(fraction)? * 10_u64.pow(3 - fraction.len() as u32),
+        ),
+        Some(_) => return None,
+        None => (value, 0),
+    };
+    let mut parts = clock.rsplit(':');
+    let seconds = digits(parts.next()?)?;
+    let minutes = parts.next().map(digits);
+    let hours = parts.next().map(digits);
+    if parts.next().is_some() || (minutes.is_some() && seconds >= 60) {
+        return None;
+    }
+    let whole = match (hours, minutes) {
+        (None, None) => seconds,
+        (None, Some(Some(minutes))) => minutes.checked_mul(60)?.checked_add(seconds)?,
+        (Some(Some(hours)), Some(Some(minutes))) if minutes < 60 => hours
+            .checked_mul(3600)?
+            .checked_add(minutes * 60 + seconds)?,
+        _ => return None,
+    };
+    whole.checked_mul(1000)?.checked_add(fraction)
+}
+
 use chrono::Datelike;
 
 // ------------------------------------------------------------

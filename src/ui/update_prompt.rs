@@ -71,7 +71,7 @@ pub fn layer<'a>(state: &'a State, palette: AppPalette) -> Element<'a, Message> 
     .into()
 }
 
-fn scrim(_theme: &Theme) -> container::Style {
+pub(super) fn scrim(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(Color {
             r: 0.0,

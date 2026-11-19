@@ -6,6 +6,7 @@
 mod menu;
 mod playback;
 mod podcasts;
+mod saved;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -28,6 +29,8 @@ use crate::ui;
 pub use crate::settings::Tab;
 pub use menu::{MenuState, MenuTarget};
 pub use podcasts::PodcastMessage;
+pub use saved::{ClipField, DeleteSaved, SavedMessage, SavedSection, TransferAction};
+pub(crate) use saved::{Dialog as SavedDialog, item_text as saved_item_text};
 
 static STARTUP: OnceLock<Vec<PathBuf>> = OnceLock::new();
 
@@ -103,6 +106,7 @@ pub enum Message {
     },
     SetTab(Tab),
     Podcast(PodcastMessage),
+    Saved(SavedMessage),
     UpdateFound(Option<crate::update::Offer>),
     DismissUpdate,
     InstallUpdate,
@@ -133,6 +137,7 @@ pub struct State {
     pub(crate) cursor: Point,
     pub(crate) menu: Option<MenuState>,
     pub(crate) podcasts: PodcastState,
+    pub(crate) saved: saved::SavedState,
     /// Decoded show artwork, keyed by image URL.
     pub(crate) artwork: HashMap<String, image::Handle>,
     /// Audio URL of the episode whose playhead we are recording.
@@ -201,6 +206,9 @@ fn boot() -> (State, Task<Message>) {
         .and_then(|show| show.image_url.clone())
     {
         tasks.push(state.request_artwork(url));
+    }
+    if state.tab == Tab::Podcasts {
+        tasks.push(state.refresh_open_show());
     }
     if !startup.is_empty() {
         tasks.push(crate::tasks::load_tracks(startup, LoadMode::ReplaceAndPlay));
@@ -380,6 +388,9 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             if state.dismiss_update() {
                 return Task::none();
             }
+            if state.saved.dialog.take().is_some() {
+                return Task::none();
+            }
             if state.menu.take().is_none() {
                 state.rename_target = None;
             }
@@ -403,11 +414,17 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
         },
         Message::SetTab(tab) => {
             state.menu = None;
+            let open_podcasts = state.tab != tab && tab == Tab::Podcasts;
             state.tab = tab;
             state.persist();
-            Task::none()
+            if open_podcasts {
+                state.refresh_open_show()
+            } else {
+                Task::none()
+            }
         }
         Message::Podcast(message) => state.podcast(message),
+        Message::Saved(message) => state.handle_saved(message),
         Message::UpdateFound(offer) => {
             state.update_offer = offer;
             Task::none()
@@ -473,12 +490,13 @@ impl State {
             position: Duration::ZERO,
             seek_drag: None,
             cover: None,
-            status: String::new(),
+            status: podcasts.collection_error.clone().unwrap_or_default(),
             tab: settings.tab,
             saved_show,
             cursor: Point::ORIGIN,
             menu: None,
             podcasts,
+            saved: saved::SavedState::default(),
             artwork: HashMap::new(),
             resume_url: None,
             resume_duration: Duration::ZERO,
@@ -528,7 +546,6 @@ impl State {
         };
         let _ = settings.save();
         let _ = crate::podcast::save_listening(&self.podcasts.listening);
-        let _ = crate::podcast::save_groups(&self.podcasts.groups);
         let _ = crate::podcast::save_panes(&self.podcasts.panes);
     }
 }

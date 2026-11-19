@@ -4,18 +4,19 @@
 //          drawn inside the podcast pane grid.
 // ------------------------------------------------------------
 
+use iced::advanced::renderer::{self, Renderer as _};
 use iced::advanced::widget::tree;
 use iced::advanced::widget::{Tree, Widget};
-use iced::advanced::renderer::{self, Renderer as _};
 use iced::advanced::{Clipboard, Layout, Shell, layout, mouse};
 use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, mouse_area, row, text, text_input};
 use iced::{Element, Event, Length, Point, Rectangle, Size, Vector};
 
-use crate::app::{MenuTarget, Message, PodcastMessage, State};
+use crate::app::{MenuTarget, Message, PodcastMessage, SavedMessage, State};
 use crate::audio::Phase;
 use crate::podcast::{
-    self, DragItem, DropBand, DropSlot, DropTarget, Episode, FavoriteItem, ListenState, Show,
+    self, DragItem, DropBand, DropSlot, DropTarget, Episode, EpisodeKey, FavoriteItem, FeedRefresh,
+    Item, ListenState, Show,
 };
 use crate::theme::{self, AppPalette};
 use crate::ui::icons::{self, icon};
@@ -34,13 +35,6 @@ pub(super) fn favorites_pane(state: &State, palette: AppPalette) -> Element<'_, 
         .spacing(6)
         .height(Length::Fill)
         .width(Length::Fill);
-    if state.podcasts.offline {
-        body = body.push(
-            text("Offline - showing saved episodes")
-                .size(13)
-                .color(palette.muted),
-        );
-    }
     let hint = favorite_hint(state);
     body = body.push(text(hint).size(12).color(palette.muted));
     body = body.push(super::list_scroll(favorite_list(state, palette)));
@@ -74,15 +68,22 @@ pub(super) fn search_pane(state: &State, palette: AppPalette) -> Element<'_, Mes
 
 pub(super) fn detail_pane(state: &State, palette: AppPalette) -> Element<'_, Message> {
     let Some(show) = state.podcasts.selected_show() else {
-        return container(
-            text("Choose a show to see its episodes.")
-                .size(14)
-                .color(palette.muted),
-        )
-        .padding(24)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into();
+        let content = state
+            .podcasts
+            .selected
+            .as_deref()
+            .and_then(|feed| refresh_status(state, feed, palette))
+            .unwrap_or_else(|| {
+                text("Choose a show to see its episodes.")
+                    .size(14)
+                    .color(palette.muted)
+                    .into()
+            });
+        return container(content)
+            .padding(24)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
     };
     let phase = state.audio.snapshot().phase();
     let words = podcast::query_words(&state.podcasts.episode_filter);
@@ -108,7 +109,9 @@ pub(super) fn detail_pane(state: &State, palette: AppPalette) -> Element<'_, Mes
             list = list.push(episode_row(state, &show.feed_url, episode, phase, palette));
         }
     }
-    if shown == 0 {
+    if shown == 0
+        && (!state.podcasts.refreshes.contains_key(&show.feed_url) || !show.episodes.is_empty())
+    {
         let message = if words.is_empty() {
             "This show has no episodes yet."
         } else {
@@ -116,12 +119,7 @@ pub(super) fn detail_pane(state: &State, palette: AppPalette) -> Element<'_, Mes
         };
         list = list.push(text(message).size(13).color(palette.muted));
     }
-    let mut body = column![detail_switch(
-        show,
-        state.podcasts.episodes_only,
-        state.podcasts.is_favorite(&show.feed_url),
-        palette,
-    )]
+    let mut body = column![detail_switch(show, state.podcasts.episodes_only, palette,)]
         .spacing(6)
         .height(Length::Fill)
         .width(Length::Fill);
@@ -129,7 +127,13 @@ pub(super) fn detail_pane(state: &State, palette: AppPalette) -> Element<'_, Mes
         body = body.push(show_summary(state, show, palette));
     }
     body = body.push(episode_tools(state, show, palette));
-    body = body.push(super::list_scroll(list));
+    let episode_area = column![
+        refresh_status(state, &show.feed_url, palette)
+            .unwrap_or_else(|| iced::widget::Space::new().into()),
+        super::list_scroll(list),
+    ]
+    .height(Length::Fill);
+    body = body.push(episode_area);
     container(body)
         .padding(8)
         .width(Length::Fill)
@@ -137,8 +141,35 @@ pub(super) fn detail_pane(state: &State, palette: AppPalette) -> Element<'_, Mes
         .into()
 }
 
+fn refresh_status<'a>(
+    state: &'a State,
+    feed: &str,
+    palette: AppPalette,
+) -> Option<Element<'a, Message>> {
+    let status = match state.podcasts.refreshes.get(feed)? {
+        FeedRefresh::Pending => text("Refreshing…").size(12).color(palette.muted).into(),
+        FeedRefresh::Failed(error) => row![
+            text(error)
+                .size(12)
+                .color(palette.muted)
+                .width(Length::Fill)
+                .wrapping(Wrapping::WordOrGlyph),
+            button(text("Retry").size(12).color(palette.text))
+                .padding([4, 8])
+                .style(theme::quiet_button(palette))
+                .on_press(Message::Podcast(PodcastMessage::RefreshShow(
+                    feed.to_string()
+                ))),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center)
+        .into(),
+    };
+    Some(status)
+}
+
 fn favorite_hint(state: &State) -> String {
-    if state.podcasts.favorites.is_empty() {
+    if state.podcasts.collection.favorites.is_empty() {
         "Favorite a show to keep its episodes.".to_string()
     } else {
         "Drag the top or bottom of a row to reorder. Drop on the middle to group.".to_string()
@@ -158,12 +189,13 @@ pub fn drag_ghost(state: &State, palette: AppPalette) -> Element<'_, Message> {
     let label = match &gesture.item {
         DragItem::Show(feed_url) => state
             .podcasts
+            .collection
             .favorites
             .iter()
             .find(|show| &show.feed_url == feed_url)
             .map(|show| show.title.clone())
             .unwrap_or_else(|| "Show".to_string()),
-        DragItem::Group(index) => match state.podcasts.groups.get(*index) {
+        DragItem::Group(index) => match state.podcasts.collection.groups.get(*index) {
             Some(FavoriteItem::Group { name, .. }) => name.clone(),
             _ => "Group".to_string(),
         },
@@ -226,7 +258,7 @@ fn search_row(state: &State, palette: AppPalette) -> Element<'_, Message> {
 fn favorite_list(state: &State, palette: AppPalette) -> Element<'_, Message> {
     let playing = playing_feed(state);
     let mut list = column![].spacing(2);
-    for (index, item) in state.podcasts.groups.iter().enumerate() {
+    for (index, item) in state.podcasts.collection.groups.iter().enumerate() {
         match item {
             FavoriteItem::Show(feed_url) => {
                 if let Some(show) = find_favorite(state, feed_url) {
@@ -290,10 +322,12 @@ fn favorite_list(state: &State, palette: AppPalette) -> Element<'_, Message> {
 //          and dropping there takes the show out of its group.
 // ------------------------------------------------------------
 fn remove_from_group_row<'a>(state: &'a State, palette: AppPalette) -> Element<'a, Message> {
-    let holding_show = state.podcasts.drag.as_ref().is_some_and(|gesture| {
-        gesture.armed && matches!(gesture.item, DragItem::Show(_))
-    });
-    let target = DropTarget::Slot(DropSlot::Before(state.podcasts.groups.len()));
+    let holding_show = state
+        .podcasts
+        .drag
+        .as_ref()
+        .is_some_and(|gesture| gesture.armed && matches!(gesture.item, DragItem::Show(_)));
+    let target = DropTarget::Slot(DropSlot::Before(state.podcasts.collection.groups.len()));
     let active = holding_show && state.podcasts.drop_target.as_ref() == Some(&target);
     let report = state.podcasts.drag.is_some();
     let label = if holding_show {
@@ -319,10 +353,13 @@ fn remove_from_group_row<'a>(state: &'a State, palette: AppPalette) -> Element<'
 }
 
 fn playing_feed(state: &State) -> Option<&str> {
+    if state.saved.playback.is_some() {
+        return None;
+    }
     if state.queue.current().is_none() {
         return None;
     }
-    state.podcasts.favorites.iter().find_map(|show| {
+    state.podcasts.collection.favorites.iter().find_map(|show| {
         show.episodes
             .iter()
             .any(|episode| is_current_episode(state, episode))
@@ -333,6 +370,7 @@ fn playing_feed(state: &State) -> Option<&str> {
 fn find_favorite<'a>(state: &'a State, feed_url: &str) -> Option<&'a Show> {
     state
         .podcasts
+        .collection
         .favorites
         .iter()
         .find(|show| show.feed_url == feed_url)
@@ -373,20 +411,14 @@ fn drag_row<'a>(
         edge_line(after_active, palette),
     ]
     .width(Length::Fill);
-    let sensor = band_sensor(
-        stacked,
-        report,
-        halves,
-        Some(press),
-        move |band, x, y| {
-            let target = match band {
-                DropBand::Before => before_target.clone(),
-                DropBand::On => on_target.clone(),
-                DropBand::After => after_target.clone(),
-            };
-            Message::Podcast(PodcastMessage::DragTarget { target, x, y })
-        },
-    );
+    let sensor = band_sensor(stacked, report, halves, Some(press), move |band, x, y| {
+        let target = match band {
+            DropBand::Before => before_target.clone(),
+            DropBand::On => on_target.clone(),
+            DropBand::After => after_target.clone(),
+        };
+        Message::Podcast(PodcastMessage::DragTarget { target, x, y })
+    });
     let mut area = mouse_area(sensor).interaction(if dragging {
         iced::mouse::Interaction::Grabbing
     } else {
@@ -423,7 +455,7 @@ fn reorder_by_halves(state: &State, before: &DropTarget) -> bool {
     else {
         return false;
     };
-    match state.podcasts.groups.get(*group) {
+    match state.podcasts.collection.groups.get(*group) {
         Some(FavoriteItem::Group { shows, .. }) => shows.iter().any(|url| url == feed),
         _ => false,
     }
@@ -860,7 +892,7 @@ fn result_row(
     let star_color = if saved { palette.accent } else { palette.muted };
     let row = row![
         mouse_area(lines)
-            .on_press(Message::Podcast(PodcastMessage::PreviewShow(
+            .on_press(Message::Podcast(PodcastMessage::OpenShow(
                 show.feed_url.clone(),
             )))
             .interaction(iced::mouse::Interaction::Pointer),
@@ -884,21 +916,17 @@ fn result_row(
 fn detail_switch(
     show: &Show,
     episodes_only: bool,
-    favorite: bool,
     palette: AppPalette,
 ) -> Element<'static, Message> {
-    let refresh = if favorite {
-        PodcastMessage::RefreshShow(show.feed_url.clone())
-    } else {
-        PodcastMessage::PreviewShow(show.feed_url.clone())
-    };
     row![
         detail_tab("Show", false, episodes_only, palette),
         detail_tab("Episodes", true, episodes_only, palette),
         button(icon(&icons::REFRESH, palette.text, 14.0))
             .padding(4)
             .style(theme::quiet_button(palette))
-            .on_press(Message::Podcast(refresh)),
+            .on_press(Message::Podcast(PodcastMessage::RefreshShow(
+                show.feed_url.clone()
+            ))),
     ]
     .spacing(6)
     .align_y(iced::Alignment::Center)
@@ -950,6 +978,14 @@ fn show_summary<'a>(state: &'a State, show: &'a Show, palette: AppPalette) -> El
         );
     }
     heading = heading.push(favorite_button(show, favorite, palette));
+    heading = heading.push(
+        button(text("Add to list…").size(12).color(palette.text))
+            .padding([4, 8])
+            .style(theme::quiet_button(palette))
+            .on_press(Message::Saved(SavedMessage::AddToList(vec![Item::Show(
+                show.feed_url.clone(),
+            )]))),
+    );
     if !favorite {
         heading = heading.push(
             text("Favorite this show to download episodes and load older ones.")
@@ -1093,6 +1129,10 @@ fn episode_row<'a>(
             from_start: false,
         })
     };
+    let menu = Message::OpenMenu(MenuTarget::Episode {
+        feed_url: feed_url.to_string(),
+        guid: episode.guid.clone(),
+    });
     let mut details = row![wrapped_title(&episode.title, 13.0, title_color)]
         .spacing(6)
         .align_y(iced::Alignment::Center)
@@ -1113,6 +1153,14 @@ fn episode_row<'a>(
             .style(theme::quiet_button(palette))
             .on_press(play_message),
         listen_mark(feed_url, episode, mark, palette),
+        super::saved_view::episode_star(
+            EpisodeKey::new(feed_url, &episode.guid),
+            state
+                .podcasts
+                .collection
+                .favorite_episode(feed_url, episode),
+            palette,
+        ),
         mouse_area(details)
             .on_press(Message::Podcast(PodcastMessage::SelectEpisode {
                 feed_url: feed_url.to_string(),
@@ -1123,12 +1171,13 @@ fn episode_row<'a>(
                 guid: episode.guid.clone(),
                 from_start: false,
             }))
-            .on_right_press(Message::OpenMenu(MenuTarget::Episode {
-                feed_url: feed_url.to_string(),
-                guid: episode.guid.clone(),
-            }))
+            .on_right_press(menu.clone())
             .interaction(iced::mouse::Interaction::Pointer),
         download_button(feed_url, episode, download, palette),
+        button(text("⋯").size(14).color(palette.text))
+            .padding([2, 5])
+            .style(theme::quiet_button(palette))
+            .on_press(menu),
     ]
     .spacing(2)
     .align_y(iced::Alignment::Center);
@@ -1262,6 +1311,9 @@ fn brief(value: &str) -> String {
 }
 
 fn is_current_episode(state: &State, episode: &Episode) -> bool {
+    if state.saved.playback.is_some() {
+        return false;
+    }
     let Some(track) = state.queue.current() else {
         return false;
     };

@@ -10,6 +10,7 @@ use lofty::picture::PictureType;
 use lofty::prelude::*;
 use lofty::probe::Probe;
 
+use crate::podcast::EpisodeKey;
 use crate::util::format_time;
 
 /// Largest embedded image kept in memory for the now-playing artwork.
@@ -31,6 +32,7 @@ pub struct Track {
     pub missing: bool,
     /// Remote audio. A downloaded copy in `path` is preferred when it exists.
     pub stream_url: Option<String>,
+    pub podcast_episode: Option<EpisodeKey>,
 }
 
 impl Track {
@@ -65,6 +67,7 @@ impl Track {
             cover: None,
             missing: false,
             stream_url: None,
+            podcast_episode: None,
         }
     }
 
@@ -83,6 +86,7 @@ impl Track {
             cover: None,
             missing: false,
             stream_url: Some(url.to_string()),
+            podcast_episode: None,
         }
     }
 

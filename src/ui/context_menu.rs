@@ -4,44 +4,55 @@
 //          context menu, so this is a layer over the page.
 // ------------------------------------------------------------
 
-use iced::widget::{button, column, container, mouse_area, opaque, row, text};
+use iced::widget::{button, column, container, mouse_area, opaque, responsive, row, text};
 use iced::{Element, Length};
 
-use crate::app::{MenuTarget, Message, State};
+use crate::app::{MenuTarget, Message, SavedMessage, State};
+use crate::podcast::{EpisodeKey, Item, NoteTarget};
 use crate::theme::{self, AppPalette};
 
 pub fn layer<'a>(state: &'a State, palette: AppPalette) -> Element<'a, Message> {
     let Some(cursor) = state.menu.as_ref().map(|menu| menu.cursor) else {
         return column![].into();
     };
-    let panel = container(items(state, palette))
-        .padding(6)
-        .width(220)
-        .style(theme::surface_panel(palette));
-    mouse_area(
-        container(
-            column![
-                iced::widget::Space::new().height(Length::Fixed(cursor.y.max(0.0))),
-                row![
-                    iced::widget::Space::new().width(Length::Fixed(cursor.x.max(0.0))),
-                    opaque(panel),
-                ],
-            ]
-            .width(Length::Shrink)
-            .height(Length::Shrink),
+    responsive(move |size| {
+        let entries = items(state);
+        let width = 220.0;
+        let height = 12.0 + 30.0 * entries.len() as f32;
+        let x = cursor.x.clamp(0.0, (size.width - width).max(0.0));
+        let y = cursor.y.clamp(0.0, (size.height - height).max(0.0));
+        let rows = entries
+            .into_iter()
+            .fold(column![].spacing(2), |rows, (label, message, danger)| {
+                rows.push(entry(label, message, palette, danger))
+            });
+        let panel = container(rows)
+            .padding(6)
+            .width(width)
+            .style(theme::surface_panel(palette));
+        mouse_area(
+            container(
+                column![
+                    iced::widget::Space::new().height(y),
+                    row![iced::widget::Space::new().width(x), opaque(panel)],
+                ]
+                .width(Length::Shrink)
+                .height(Length::Shrink),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill),
         )
-        .width(Length::Fill)
-        .height(Length::Fill),
-    )
-    .on_press(Message::CloseMenu)
+        .on_press(Message::CloseMenu)
+        .into()
+    })
     .into()
 }
 
-fn items(state: &State, palette: AppPalette) -> Element<'_, Message> {
+fn items(state: &State) -> Vec<(String, Message, bool)> {
     let Some(menu) = &state.menu else {
-        return column![].into();
+        return Vec::new();
     };
-    let entries: Vec<(String, Message, bool)> = match &menu.target {
+    match &menu.target {
         MenuTarget::Queue(index) => queue_items(state, *index),
         MenuTarget::Playlist(name) => vec![
             (
@@ -63,12 +74,7 @@ fn items(state: &State, palette: AppPalette) -> Element<'_, Message> {
         MenuTarget::Episode { feed_url, guid } => episode_items(state, feed_url, guid),
         MenuTarget::Show(feed_url) => show_items(state, feed_url),
         MenuTarget::Group(index) => group_items(*index),
-    };
-    let mut column = column![].spacing(2);
-    for (label, message, danger) in entries {
-        column = column.push(entry(label, message, palette, danger));
     }
-    column.into()
 }
 
 fn queue_items(state: &State, index: usize) -> Vec<(String, Message, bool)> {
@@ -104,8 +110,10 @@ fn queue_items(state: &State, index: usize) -> Vec<(String, Message, bool)> {
 }
 
 fn episode_items(state: &State, feed_url: &str, guid: &str) -> Vec<(String, Message, bool)> {
+    let episode_key = EpisodeKey::new(feed_url, guid);
     let downloaded = state
         .podcasts
+        .collection
         .favorites
         .iter()
         .find(|show| show.feed_url == feed_url)
@@ -144,6 +152,25 @@ fn episode_items(state: &State, feed_url: &str, guid: &str) -> Vec<(String, Mess
                 feed_url: feed_url.to_string(),
                 guid: guid.to_string(),
             }),
+            false,
+        ),
+        (
+            "Add to list…".to_string(),
+            Message::Saved(SavedMessage::AddToList(vec![Item::Episode(
+                episode_key.clone(),
+            )])),
+            false,
+        ),
+        (
+            "Add note…".to_string(),
+            Message::Saved(SavedMessage::NewNote(NoteTarget::Episode(
+                episode_key.clone(),
+            ))),
+            false,
+        ),
+        (
+            "New clip…".to_string(),
+            Message::Saved(SavedMessage::NewClip(episode_key)),
             false,
         ),
         (
@@ -203,8 +230,15 @@ fn show_items(state: &State, feed_url: &str) -> Vec<(String, Message, bool)> {
             )),
             false,
         ),
+        (
+            "Add to list…".to_string(),
+            Message::Saved(SavedMessage::AddToList(vec![Item::Show(
+                feed_url.to_string(),
+            )])),
+            false,
+        ),
     ];
-    if crate::podcast::group_index_of(&state.podcasts.groups, feed_url).is_some() {
+    if crate::podcast::group_index_of(&state.podcasts.collection.groups, feed_url).is_some() {
         entries.push((
             "Remove from group".to_string(),
             Message::Podcast(crate::app::PodcastMessage::RemoveFromGroup(

@@ -18,7 +18,7 @@ use crate::ui::icons::{self, icon};
 pub fn view<'a>(
     track: Option<&'a Track>,
     cover: Option<&'a image::Handle>,
-    loading: bool,
+    loading: Option<&str>,
     palette: AppPalette,
 ) -> Element<'a, Message> {
     let art: Element<'a, Message> = if let Some(cover) = cover {
@@ -40,8 +40,8 @@ pub fn view<'a>(
         Some(track) => (track.title.as_str(), track.artist_label()),
         None => ("Nothing playing", String::new()),
     };
-    let (subtitle, subtitle_color) = if loading {
-        ("Loading stream...".to_string(), palette.accent)
+    let (subtitle, subtitle_color) = if let Some(loading) = loading {
+        (loading.to_string(), palette.accent)
     } else {
         (artist, palette.muted)
     };
