@@ -22,8 +22,8 @@ use iced::widget::pane_grid;
 use serde::{Deserialize, Serialize};
 
 pub use collection::{
-    Clip, ClipRange, Collection, EpisodeKey, EpisodeSource, Item, MergeCounts, Note, NoteTarget,
-    SavedList, Transfer, modified_after,
+    Clip, ClipRange, Collection, EpisodeKey, EpisodeSource, FavoritesImportCounts,
+    FavoritesTransfer, Item, MergeCounts, Note, NoteTarget, SavedList, Transfer, modified_after,
 };
 pub use download::{download_task, episode_path, remove_download};
 pub use feed::{fetch_artwork, fetch_show};

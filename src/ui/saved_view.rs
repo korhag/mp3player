@@ -100,7 +100,7 @@ pub fn view(state: &State, palette: AppPalette) -> Element<'_, Message> {
                 palette,
             ));
     }
-    let busy = state.saved.transfer_busy || state.saved.mp3_busy;
+    let busy = state.file_dialog_busy();
     let file_actions = row![
         action(
             "Export JSON…",
@@ -260,8 +260,7 @@ fn item_row(state: &State, item: Item, palette: AppPalette) -> Element<'_, Messa
                 ))
                 .push(action(
                     "Export MP3…",
-                    (!state.saved.mp3_busy && !state.saved.transfer_busy)
-                        .then_some(SavedMessage::ExportMp3(*id)),
+                    (!state.file_dialog_busy()).then_some(SavedMessage::ExportMp3(*id)),
                     palette,
                 ))
                 .push(action(
@@ -556,7 +555,7 @@ pub(super) fn dialog<'a>(state: &'a State, palette: AppPalette) -> Element<'a, M
                     ),
                     action(
                         "Save clip and export MP3…",
-                        (!state.saved.mp3_busy && !state.saved.transfer_busy)
+                        (!state.file_dialog_busy())
                             .then_some(SavedMessage::SaveClip { export: true }),
                         palette
                     ),

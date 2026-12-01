@@ -35,6 +35,9 @@ pub struct Snapshot {
     pub error: Option<String>,
     /// Length reported by the decoder. None when the format has no timing.
     pub duration: Option<Duration>,
+    /// Number of unpublished transport commands and the user's latest intent.
+    /// While a stream is opening, retain its intent even after command delivery.
+    pub(crate) transport: Option<(usize, Phase)>,
 }
 
 // ------------------------------------------------------------
@@ -63,6 +66,26 @@ impl Snapshot {
             Phase::Stopped
         }
     }
+
+    pub fn transport_phase(&self) -> Phase {
+        self.transport
+            .map_or_else(|| self.phase(), |(_, phase)| phase)
+    }
+
+    pub fn awaiting_transport(&self) -> bool {
+        self.transport.is_some_and(|(count, _)| count > 0)
+    }
+
+    fn acknowledge_transport(&mut self, handled: bool) {
+        if let Some((pending, _)) = &mut self.transport {
+            if handled {
+                *pending -= 1;
+            }
+            if *pending == 0 && !self.loading {
+                self.transport = None;
+            }
+        }
+    }
 }
 
 impl Default for Snapshot {
@@ -76,13 +99,22 @@ impl Default for Snapshot {
             loading: false,
             error: None,
             duration: None,
+            transport: None,
         }
     }
 }
 
 enum Command {
-    Play { path: PathBuf, start_at: Duration },
-    PlayStream { url: String, start_at: Duration },
+    Play {
+        path: PathBuf,
+        start_at: Duration,
+        paused: bool,
+    },
+    PlayStream {
+        url: String,
+        start_at: Duration,
+        paused: bool,
+    },
     Pause,
     Resume,
     Stop,
@@ -134,23 +166,62 @@ impl AudioHandle {
     }
 
     pub fn play(&self, path: PathBuf, start_at: Duration) -> bool {
-        self.tx.send(Command::Play { path, start_at }).is_ok()
+        self.open_file(path, start_at, false)
     }
 
-    pub fn play_stream(&self, url: String, start_at: Duration) {
-        let _ = self.tx.send(Command::PlayStream { url, start_at });
+    pub fn open_file(&self, path: PathBuf, start_at: Duration, paused: bool) -> bool {
+        self.send_transport(
+            Command::Play {
+                path,
+                start_at,
+                paused,
+            },
+            if paused {
+                Phase::Paused
+            } else {
+                Phase::Playing
+            },
+        )
+    }
+
+    pub fn open_stream(&self, url: String, start_at: Duration, paused: bool) -> bool {
+        self.send_transport(
+            Command::PlayStream {
+                url,
+                start_at,
+                paused,
+            },
+            if paused {
+                Phase::Paused
+            } else {
+                Phase::Playing
+            },
+        )
     }
 
     pub fn pause(&self) {
-        let _ = self.tx.send(Command::Pause);
+        self.send_transport(Command::Pause, Phase::Paused);
     }
 
     pub fn resume(&self) {
-        let _ = self.tx.send(Command::Resume);
+        self.send_transport(Command::Resume, Phase::Playing);
     }
 
     pub fn stop(&self) {
-        let _ = self.tx.send(Command::Stop);
+        self.send_transport(Command::Stop, Phase::Stopped);
+    }
+
+    fn send_transport(&self, command: Command, phase: Phase) -> bool {
+        let mut snapshot = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if self.tx.send(command).is_err() {
+            return false;
+        }
+        let pending = snapshot.transport.map_or(0, |(count, _)| count);
+        snapshot.transport = Some((pending + 1, phase));
+        true
     }
 
     pub fn seek(&self, position: Duration) {
@@ -172,6 +243,16 @@ impl AudioHandle {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_stalled_worker(snapshot: Snapshot, test: impl FnOnce(Self)) {
+        let (tx, _commands) = mpsc::channel();
+        test(Self {
+            tx,
+            snapshot: Arc::new(Mutex::new(snapshot)),
+            thread: None,
+        });
     }
 }
 
@@ -203,6 +284,7 @@ fn audio_thread(rx: Receiver<Command>, snapshot: Arc<Mutex<Snapshot>>, mut volum
     let mut error = None;
     let mut known_duration: Option<Duration> = None;
     let mut pending: Option<PendingStream> = None;
+    let mut stream_paused = false;
     // Kept until the next track so the stream's download task stays alive.
     let mut stream_runtime: Option<tokio::runtime::Runtime> = None;
 
@@ -214,16 +296,30 @@ fn audio_thread(rx: Receiver<Command>, snapshot: Arc<Mutex<Snapshot>>, mut volum
         };
 
         let mut seek_position = None;
+        let transport_changed = matches!(
+            command,
+            Some(
+                Command::Play { .. }
+                    | Command::PlayStream { .. }
+                    | Command::Pause
+                    | Command::Resume
+                    | Command::Stop
+            )
+        );
         if let Some(command) = command {
             match command {
                 Command::Shutdown => break,
-                Command::Play { path, start_at } => {
+                Command::Play {
+                    path,
+                    start_at,
+                    paused,
+                } => {
                     play_token += 1;
                     pending = None;
                     finish_stream(&player, &mut stream_runtime);
                     generation += 1;
                     known_duration = None;
-                    match load_source(&player, &path, volume, start_at) {
+                    match load_source(&player, &path, volume, start_at, paused) {
                         Ok(duration) => {
                             known_duration = duration;
                             active = true;
@@ -239,19 +335,26 @@ fn audio_thread(rx: Receiver<Command>, snapshot: Arc<Mutex<Snapshot>>, mut volum
                         }
                     }
                 }
-                Command::PlayStream { url, start_at } => {
+                Command::PlayStream {
+                    url,
+                    start_at,
+                    paused,
+                } => {
                     play_token += 1;
                     let token = play_token;
                     finish_stream(&player, &mut stream_runtime);
                     active = false;
                     error = None;
                     known_duration = None;
+                    stream_paused = paused;
                     pending = Some(spawn_stream(url, token, start_at));
                 }
                 Command::Pause => {
+                    stream_paused = true;
                     player.pause();
                 }
                 Command::Resume => {
+                    stream_paused = false;
                     if active {
                         player.play();
                     }
@@ -279,23 +382,25 @@ fn audio_thread(rx: Receiver<Command>, snapshot: Arc<Mutex<Snapshot>>, mut volum
 
         if let Some((arrived, start_at)) = take_ready_stream(&mut pending, play_token) {
             match arrived {
-                Ok(opened) => match start_stream(&player, opened, volume, start_at) {
-                    Ok((runtime, duration)) => {
-                        stream_runtime = Some(runtime);
-                        known_duration = duration;
-                        generation += 1;
-                        active = true;
-                        error = None;
-                        if start_at > Duration::ZERO {
-                            seek_position = Some(start_at);
+                Ok(opened) => {
+                    match start_stream(&player, opened, volume, start_at, stream_paused) {
+                        Ok((runtime, duration)) => {
+                            stream_runtime = Some(runtime);
+                            known_duration = duration;
+                            generation += 1;
+                            active = true;
+                            error = None;
+                            if start_at > Duration::ZERO {
+                                seek_position = Some(start_at);
+                            }
+                        }
+                        Err(message) => {
+                            generation += 1;
+                            active = false;
+                            error = Some(message);
                         }
                     }
-                    Err(message) => {
-                        generation += 1;
-                        active = false;
-                        error = Some(message);
-                    }
-                },
+                }
                 Err(message) => {
                     generation += 1;
                     active = false;
@@ -313,6 +418,7 @@ fn audio_thread(rx: Receiver<Command>, snapshot: Arc<Mutex<Snapshot>>, mut volum
             error.clone(),
             seek_position,
             known_duration,
+            transport_changed,
         );
     }
 }
@@ -374,6 +480,7 @@ fn start_stream(
     opened: OpenedStream,
     volume: f32,
     start_at: Duration,
+    paused: bool,
 ) -> Result<(tokio::runtime::Runtime, Option<Duration>), String> {
     let (reader, runtime) = opened.into_parts();
     let byte_len = reader.content_length().filter(|len| *len > 0);
@@ -395,7 +502,9 @@ fn start_stream(
     if start_at > Duration::ZERO {
         let _ = player.try_seek(start_at);
     }
-    player.play();
+    if !paused {
+        player.play();
+    }
     Ok((runtime, duration))
 }
 
@@ -404,6 +513,7 @@ fn load_source(
     path: &std::path::Path,
     volume: f32,
     start_at: Duration,
+    paused: bool,
 ) -> Result<Option<Duration>, String> {
     let file =
         File::open(path).map_err(|error| format!("Could not open {}: {error}", path.display()))?;
@@ -425,7 +535,9 @@ fn load_source(
     if start_at > Duration::ZERO {
         let _ = player.try_seek(start_at);
     }
-    player.play();
+    if !paused {
+        player.play();
+    }
     Ok(duration)
 }
 
@@ -448,6 +560,7 @@ fn publish(
     error: Option<String>,
     seek_position: Option<Duration>,
     duration: Option<Duration>,
+    transport_changed: bool,
 ) {
     let mut current = snapshot.lock().unwrap_or_else(|poison| poison.into_inner());
     current.generation = generation;
@@ -464,6 +577,7 @@ fn publish(
     current.active = active;
     current.loading = loading;
     current.error = error;
+    current.acknowledge_transport(transport_changed);
 }
 
 fn set_error(snapshot: &Mutex<Snapshot>, message: &str) {
@@ -473,6 +587,7 @@ fn set_error(snapshot: &Mutex<Snapshot>, message: &str) {
     current.empty = true;
     current.paused = true;
     current.loading = false;
+    current.transport = None;
 }
 
 #[cfg(test)]
@@ -495,5 +610,61 @@ mod tests {
         assert_eq!(snapshot(false, true, false).phase(), Phase::Playing);
         assert_eq!(snapshot(false, true, true).phase(), Phase::Paused);
         assert_eq!(snapshot(false, false, true).phase(), Phase::Stopped);
+    }
+
+    #[test]
+    fn earlier_acknowledgements_do_not_overwrite_a_later_stream_intent() {
+        AudioHandle::with_stalled_worker(snapshot(false, true, false), |audio| {
+            audio.pause();
+            audio.open_stream("stream".into(), Duration::ZERO, true);
+            let mut snapshot = audio.snapshot.lock().unwrap();
+            snapshot.acknowledge_transport(true); // Earlier pause reached the worker.
+            assert!(snapshot.awaiting_transport());
+            snapshot.loading = true;
+            snapshot.active = false;
+            snapshot.acknowledge_transport(true); // New stream is still opening.
+            assert!(!snapshot.awaiting_transport());
+            assert_eq!(snapshot.transport_phase(), Phase::Paused);
+            drop(snapshot);
+
+            audio.resume();
+            let mut snapshot = audio.snapshot.lock().unwrap();
+            snapshot.acknowledge_transport(true);
+            assert_eq!(snapshot.transport_phase(), Phase::Playing);
+            snapshot.loading = false;
+            snapshot.active = true;
+            snapshot.paused = false;
+            snapshot.acknowledge_transport(false);
+            assert!(snapshot.transport.is_none());
+            assert_eq!(snapshot.transport_phase(), Phase::Playing);
+        });
+    }
+
+    #[test]
+    fn replacement_audio_can_remain_paused_until_resumed() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("track.wav");
+        let mut writer = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 8000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for _ in 0..800 {
+            writer.write_sample(0_i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        let (mixer, _output) =
+            rodio::mixer::mixer(1_u16.try_into().unwrap(), 8000_u32.try_into().unwrap());
+        let player = Player::connect_new(&mixer);
+        load_source(&player, &path, 1.0, Duration::ZERO, true).unwrap();
+        assert!(player.is_paused());
+        assert!(!player.empty());
+        player.play();
+        assert!(!player.is_paused());
     }
 }

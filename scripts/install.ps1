@@ -3,21 +3,19 @@
 # Purpose: Builds the release player and installs it for the
 #          current Windows user. No administrator rights.
 #
-# Usage (from Command Prompt or PowerShell):
-#   scripts\install.cmd
-#   scripts\install.cmd -Desktop
-#   powershell -ExecutionPolicy Bypass -File scripts\install.ps1
-#   powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -FromApp
-#
-# Re-run the script to upgrade an existing install.
-# -FromApp is the in-app upgrade: no questions, then reopen Soundkeep.
+# Run scripts\install-windows.cmd, or use:
+#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1
+# Re-run to upgrade. -FromApp is used by the in-app updater.
+# The installed copy also supports -Uninstall and -DeleteData.
 # ------------------------------------------------------------
 
 [CmdletBinding()]
 param(
     [switch]$Desktop,
     [switch]$NoPrompt,
-    [switch]$FromApp
+    [switch]$FromApp,
+    [switch]$Uninstall,
+    [switch]$DeleteData
 )
 
 if ($FromApp) {
@@ -49,6 +47,57 @@ function Ask-Yes([string]$Prompt) {
     return $answer -match "^[yY]"
 }
 
+# Uninstall must run without access to the project checkout.
+if ($Uninstall) {
+    $exe = Join-Path $InstallDir "soundkeep.exe"
+    $running = @(Get-Process -Name "soundkeep" -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })
+    if ($running.Count -gt 0) {
+        $running | Stop-Process -Force
+        $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+    }
+
+    $dataDir = $null
+    if ($DeleteData -and (Test-Path -LiteralPath $exe)) {
+        $printed = & $exe --print-data-dir 2>$null
+        if ($LASTEXITCODE -eq 0 -and $printed) {
+            $dataDir = "$printed".Trim()
+        }
+    }
+    if (-not $dataDir) {
+        $dataDir = Join-Path $env:LOCALAPPDATA "Soundkeep\Soundkeep\data"
+    }
+    foreach ($extension in $AudioExtensions) {
+        $openWith = "HKCU:\Software\Classes\$extension\OpenWithProgids"
+        if (Test-Path $openWith) {
+            Remove-ItemProperty -Path $openWith -Name $ProgId -ErrorAction SilentlyContinue
+        }
+        $explorer = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$extension\OpenWithProgids"
+        if (Test-Path $explorer) {
+            Remove-ItemProperty -Path $explorer -Name $ProgId -ErrorAction SilentlyContinue
+        }
+    }
+    Remove-Item -Path "HKCU:\Software\Classes\$ProgId" -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path "HKCU:\Software\Classes\Applications\soundkeep.exe" -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path "HKCU:\Software\Soundkeep" -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-ItemProperty -Path "HKCU:\Software\RegisteredApplications" -Name $AppName -ErrorAction SilentlyContinue
+    Remove-Item -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Soundkeep" -Recurse -Force -ErrorAction SilentlyContinue
+    $startLink = Join-Path ([Environment]::GetFolderPath("Programs")) "Soundkeep.lnk"
+    $legacyStartLink = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Soundkeep.lnk"
+    $desktopLink = Join-Path ([Environment]::GetFolderPath("Desktop")) "Soundkeep.lnk"
+    Remove-Item -LiteralPath $startLink, $legacyStartLink, $desktopLink -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $InstallDir) {
+        Remove-Item -LiteralPath $InstallDir -Recurse -Force
+    }
+    if ($DeleteData -and (Test-Path -LiteralPath $dataDir)) {
+        Remove-Item -LiteralPath $dataDir -Recurse -Force
+        Write-Host "Deleted playlists and settings: $dataDir"
+    } elseif (Test-Path -LiteralPath $dataDir) {
+        Write-Host "Kept playlists and settings: $dataDir"
+    }
+    Write-Host "Soundkeep was removed."
+    exit 0
+}
+
 function Refresh-CargoPath {
     $cargoHome = Join-Path $env:USERPROFILE ".cargo\bin"
     if (Test-Path (Join-Path $cargoHome "cargo.exe")) {
@@ -76,9 +125,76 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     }
 }
 
-$linker = Get-Command link.exe -ErrorAction SilentlyContinue
-if (-not $linker) {
-    Write-Warning "link.exe was not found. If the build fails, install Visual Studio Build Tools with the 'Desktop development with C++' workload."
+function Test-MsvcBuildTools {
+    if (Get-Command link.exe -ErrorAction SilentlyContinue) {
+        return $true
+    }
+
+    # Rust can find a Visual Studio installation even when link.exe is not on PATH.
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (-not (Test-Path -LiteralPath $vswhere)) {
+        return $false
+    }
+    $installation = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    return $LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace(($installation | Out-String))
+}
+
+$buildTarget = $env:CARGO_BUILD_TARGET
+if (-not $buildTarget) {
+    # Cargo configuration may select a target other than rustc's host. Let Cargo
+    # handle that case instead of requiring MSVC for a different target.
+    $cargoConfigDirs = @()
+    $dir = Get-Item -LiteralPath $Root
+    while ($null -ne $dir) {
+        $cargoConfigDirs += Join-Path $dir.FullName ".cargo"
+        $dir = $dir.Parent
+    }
+    if ($env:CARGO_HOME) {
+        $cargoConfigDirs += $env:CARGO_HOME
+    } else {
+        $cargoConfigDirs += Join-Path $env:USERPROFILE ".cargo"
+    }
+    $hasCargoConfig = $false
+    foreach ($configDir in $cargoConfigDirs) {
+        if ((Test-Path -LiteralPath (Join-Path $configDir "config")) -or
+            (Test-Path -LiteralPath (Join-Path $configDir "config.toml"))) {
+            $hasCargoConfig = $true
+            break
+        }
+    }
+    $rustVersion = & rustc -vV
+    if ($LASTEXITCODE -ne 0) {
+        throw "Could not determine the Rust build target. Check that rustc is installed and run the installer again."
+    }
+    $hostLine = $rustVersion | Where-Object { $_ -like 'host: *' } | Select-Object -First 1
+    if (-not $hostLine) {
+        throw "Could not determine the Rust build target. Check that rustc is installed and run the installer again."
+    }
+    $buildTarget = $hostLine.Substring(6).Trim()
+    if ($hasCargoConfig) {
+        $buildTarget = ""
+    }
+}
+
+if ($buildTarget -match 'msvc' -and -not (Test-MsvcBuildTools)) {
+    Write-Host "Microsoft C++ Build Tools are required to build Soundkeep."
+    Write-Host "The download is several GB and Windows may ask for administrator permission."
+    $canInstall = Get-Command winget -ErrorAction SilentlyContinue
+    if ($canInstall -and (Ask-Yes "Install Visual Studio Build Tools with the C++ workload now?")) {
+        winget install --id Microsoft.VisualStudio.2022.BuildTools --exact --accept-package-agreements --accept-source-agreements --override '--passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --wait --norestart'
+        $installExitCode = $LASTEXITCODE
+        if ($installExitCode -eq 3010) {
+            throw "Build Tools were installed and Windows needs to restart. Restart Windows, then run this installer again."
+        }
+        if ($installExitCode -ne 0) {
+            throw "Visual Studio Build Tools installation failed (exit code $installExitCode). Open Visual Studio Installer and install the Desktop development with C++ workload, then run this installer again."
+        }
+        if (-not (Test-MsvcBuildTools)) {
+            throw "The C++ Build Tools were not detected after installation. Open Visual Studio Installer and install the Desktop development with C++ workload, then run this installer again."
+        }
+    } else {
+        throw "Install Visual Studio Build Tools with the Desktop development with C++ workload from https://visualstudio.microsoft.com/visual-cpp-build-tools/, then run this installer again."
+    }
 }
 
 # Compiling iced needs several GB. If the project drive is tight, build elsewhere.
@@ -131,7 +247,7 @@ $exe = Join-Path $InstallDir "soundkeep.exe"
 $icon = Join-Path $InstallDir "soundkeep.ico"
 
 # A running player locks soundkeep.exe, so Copy-Item cannot replace it.
-$running = @(Get-Process -Name "soundkeep" -ErrorAction SilentlyContinue)
+$running = @(Get-Process -Name "soundkeep" -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })
 if ($running.Count -gt 0) {
     Write-Host "Closing Soundkeep so the new version can replace it..."
     $running | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -150,7 +266,9 @@ for ($attempt = 1; $attempt -le 15; $attempt++) {
     }
 }
 Copy-Item (Join-Path $Root "assets\icon.ico") $icon -Force
-Copy-Item (Join-Path $PSScriptRoot "uninstall.ps1") (Join-Path $InstallDir "uninstall.ps1") -Force
+Copy-Item -LiteralPath $PSCommandPath -Destination (Join-Path $InstallDir "install.ps1") -Force
+$oldUninstaller = Join-Path $InstallDir "uninstall.ps1"
+if (Test-Path -LiteralPath $oldUninstaller) { Remove-Item -LiteralPath $oldUninstaller -Force }
 
 if (-not $Desktop -and (Test-Interactive)) {
     $Desktop = Ask-Yes "Also create a desktop shortcut?"
@@ -166,7 +284,7 @@ function New-Shortcut([string]$ShortcutPath, [string]$Target) {
     $shortcut.Save()
 }
 
-$startMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
+$startMenu = [Environment]::GetFolderPath("Programs")
 New-Item -ItemType Directory -Force -Path $startMenu | Out-Null
 New-Shortcut (Join-Path $startMenu "Soundkeep.lnk") $exe
 $desktopLink = Join-Path ([Environment]::GetFolderPath("Desktop")) "Soundkeep.lnk"
@@ -219,7 +337,7 @@ New-ItemProperty -Path $registered -Name $AppName -Value "Software\Soundkeep\Cap
 
 $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Soundkeep"
 New-Item -Path $uninstallKey -Force | Out-Null
-$uninstallCommand = "powershell.exe -ExecutionPolicy Bypass -File `"$InstallDir\uninstall.ps1`""
+$uninstallCommand = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$InstallDir\install.ps1`" -Uninstall -NoPrompt"
 $sizeKb = [int]((Get-Item $exe).Length / 1KB)
 New-ItemProperty -Path $uninstallKey -Name "DisplayName" -Value $AppName -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $uninstallKey -Name "DisplayVersion" -Value $version -PropertyType String -Force | Out-Null
@@ -253,4 +371,4 @@ Write-Host "Installed $AppName $version"
 Write-Host "Program: $exe"
 Write-Host "Open it from the Start Menu, or right-click an audio file -> Open with -> Soundkeep."
 Write-Host "Windows does not let an installer set the default app. Choose 'Always' once in Open with."
-Write-Host "To remove it, run scripts\uninstall.ps1"
+Write-Host "To remove it, open Windows Settings > Apps > Installed apps."

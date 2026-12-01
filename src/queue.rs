@@ -5,13 +5,15 @@
 //          changes which track Next and Previous choose.
 // ------------------------------------------------------------
 
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rand::RngExt;
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 
-use crate::library::Track;
+use crate::library::{Track, path_key};
 
 /// Previous restarts the current track after this much playback.
 const RESTART_AFTER: Duration = Duration::from_secs(3);
@@ -42,6 +44,12 @@ pub enum Step {
     End,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Removed {
+    pub count: usize,
+    pub current: bool,
+}
+
 // ------------------------------------------------------------
 // Struct: Queue
 // Purpose: Owns the tracks and the playback cursor.
@@ -49,6 +57,8 @@ pub enum Step {
 #[derive(Debug, Clone)]
 pub struct Queue {
     tracks: Vec<Track>,
+    /// Invalidate cached file membership when a visible track can change.
+    revision: u64,
     /// Indexes into `tracks`, in playback order.
     order: Vec<usize>,
     cursor: usize,
@@ -70,6 +80,7 @@ impl Queue {
     pub fn new() -> Self {
         Self {
             tracks: Vec::new(),
+            revision: 0,
             order: Vec::new(),
             cursor: 0,
             shuffle: false,
@@ -87,6 +98,10 @@ impl Queue {
 
     pub fn tracks(&self) -> &[Track] {
         &self.tracks
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn shuffle_enabled(&self) -> bool {
@@ -120,6 +135,7 @@ impl Queue {
 
     pub fn current_mut(&mut self) -> Option<&mut Track> {
         let index = self.current_display_index()?;
+        self.revision = self.revision.wrapping_add(1);
         self.tracks.get_mut(index)
     }
 
@@ -146,11 +162,51 @@ impl Queue {
     //          current track in random playback slots.
     // --------------------------------------------------------
     pub fn push_many(&mut self, tracks: Vec<Track>) {
+        if !tracks.is_empty() {
+            self.revision = self.revision.wrapping_add(1);
+        }
         for track in tracks {
             let index = self.tracks.len();
             self.tracks.push(track);
             self.insert_playback_index(index);
         }
+    }
+
+    /// Keep folder additions unique while preserving an explicitly opened file's new row.
+    pub fn append_folder_tracks(
+        &mut self,
+        mut tracks: Vec<Track>,
+        explicit_files: &HashSet<PathBuf>,
+    ) -> usize {
+        if tracks.is_empty() {
+            return 0;
+        }
+        let mut present: HashSet<_> = self
+            .tracks
+            .iter()
+            .filter(|track| !track.path.as_os_str().is_empty())
+            .map(|track| path_key(&track.path))
+            .collect();
+        tracks.retain(|track| {
+            let key = path_key(&track.path);
+            !key.as_os_str().is_empty() && (explicit_files.contains(&key) || present.insert(key))
+        });
+        let added = tracks.len();
+        self.push_many(tracks);
+        added
+    }
+
+    pub fn local_index_from(&self, path: &Path, start: usize) -> Option<usize> {
+        if path.as_os_str().is_empty() {
+            return None;
+        }
+        let key = path_key(path);
+        self.tracks
+            .iter()
+            .enumerate()
+            .skip(start)
+            .find(|(_, track)| path_key(&track.path) == key)
+            .map(|(index, _)| index)
     }
 
     // --------------------------------------------------------
@@ -170,39 +226,73 @@ impl Queue {
     // --------------------------------------------------------
     // Function: remove_display
     // Purpose: Removes a visible row and repairs the cursor.
-    // Output: True when the removed row was the current track.
+    // Output: Number removed and whether the current row changed.
     // --------------------------------------------------------
-    pub fn remove_display(&mut self, display_index: usize) -> bool {
+    pub fn remove_display(&mut self, display_index: usize) -> Removed {
         if display_index >= self.tracks.len() {
-            return false;
+            return Removed::default();
         }
-        let removed_current = self.current_display_index() == Some(display_index);
-        let order_pos = self.order.iter().position(|index| *index == display_index);
-        self.tracks.remove(display_index);
-        self.order.retain(|index| *index != display_index);
-        for index in &mut self.order {
-            if *index > display_index {
-                *index -= 1;
+        self.remove_where(|index, _| index == display_index)
+    }
+
+    pub fn remove_paths(&mut self, paths: &[PathBuf], folders: bool) -> Removed {
+        let keys: HashSet<_> = paths
+            .iter()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| path_key(p))
+            .collect();
+        self.remove_where(|_, track| {
+            if track.path.as_os_str().is_empty() {
+                return false;
             }
-        }
-        if removed_current {
-            if self.order.is_empty() {
-                self.cursor = 0;
-            } else if let Some(position) = order_pos {
-                self.cursor = position.min(self.order.len() - 1);
+            let path = path_key(&track.path);
+            if folders {
+                path.ancestors().skip(1).any(|parent| keys.contains(parent))
+            } else {
+                keys.contains(&path)
             }
-        } else if let Some(position) = order_pos {
-            if position < self.cursor {
-                self.cursor -= 1;
-            }
+        })
+    }
+
+    fn remove_where(&mut self, mut discard: impl FnMut(usize, &Track) -> bool) -> Removed {
+        let current = self.current_display_index();
+        let mut new_indexes = Vec::with_capacity(self.tracks.len());
+        let mut kept = 0;
+        self.tracks.retain(|track| {
+            let keep = !discard(new_indexes.len(), track);
+            new_indexes.push(keep.then_some(kept));
+            kept += usize::from(keep);
+            keep
+        });
+        let removed = Removed {
+            count: new_indexes.len() - kept,
+            current: current.is_some_and(|index| new_indexes[index].is_none()),
+        };
+        if removed.count > 0 {
+            self.revision = self.revision.wrapping_add(1);
+            // With the old current gone, this slot holds its next surviving
+            // playback neighbor, or the last survivor at the end of the queue.
+            let before = self.order[..self.cursor]
+                .iter()
+                .filter(|&&index| new_indexes[index].is_some())
+                .count();
+            self.order.retain_mut(|index| {
+                if let Some(new_index) = new_indexes[*index] {
+                    *index = new_index;
+                    true
+                } else {
+                    false
+                }
+            });
+            self.cursor = before.min(self.order.len().saturating_sub(1));
         }
-        if !self.order.is_empty() && self.cursor >= self.order.len() {
-            self.cursor = self.order.len() - 1;
-        }
-        removed_current
+        removed
     }
 
     pub fn clear(&mut self) {
+        if !self.tracks.is_empty() {
+            self.revision = self.revision.wrapping_add(1);
+        }
         self.tracks.clear();
         self.order.clear();
         self.cursor = 0;
@@ -242,6 +332,7 @@ impl Queue {
     //          queue starts on this track.
     // --------------------------------------------------------
     pub fn insert_next(&mut self, track: Track) {
+        self.revision = self.revision.wrapping_add(1);
         let index = self.tracks.len();
         self.tracks.push(track);
         if self.order.is_empty() {
@@ -265,6 +356,9 @@ impl Queue {
                 *track = replacement.clone();
                 count += 1;
             }
+        }
+        if count > 0 && old != replacement.path {
+            self.revision = self.revision.wrapping_add(1);
         }
         count
     }

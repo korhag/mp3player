@@ -666,8 +666,7 @@ impl State {
         let Some((key, secret)) =
             podcast::credentials(&self.podcasts.saved_key, &self.podcasts.saved_secret)
         else {
-            self.tab = super::Tab::Settings;
-            self.persist();
+            self.open_settings(super::SettingsTab::PodcastIndex);
             self.status = "Add a Podcast Index API key to load older episodes.".to_string();
             return Task::none();
         };
@@ -716,8 +715,7 @@ impl State {
         let Some((key, secret)) =
             podcast::credentials(&self.podcasts.saved_key, &self.podcasts.saved_secret)
         else {
-            self.tab = super::Tab::Settings;
-            self.persist();
+            self.open_settings(super::SettingsTab::PodcastIndex);
             self.status = "Add a Podcast Index API key to search.".to_string();
             return Task::none();
         };

@@ -319,7 +319,7 @@ impl State {
     }
 
     pub(super) fn export_clip(&mut self, id: Uuid) -> Task<Message> {
-        if self.saved.mp3_busy || self.saved.transfer_busy {
+        if self.file_dialog_busy() {
             return Task::none();
         }
         let Some(clip) = self.podcasts.collection.items.clip(id) else {

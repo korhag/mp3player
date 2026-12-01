@@ -72,6 +72,10 @@ pub struct Settings {
     #[serde(default)]
     pub queue_index: Option<usize>,
     #[serde(default)]
+    pub music_folders: Vec<PathBuf>,
+    #[serde(default)]
+    pub browse_folders: bool,
+    #[serde(default)]
     pub podcast_index_key: String,
     #[serde(default)]
     pub podcast_index_secret: String,
@@ -98,6 +102,8 @@ impl Default for Settings {
             repeat: RepeatMode::Off,
             queue: Vec::new(),
             queue_index: None,
+            music_folders: Vec::new(),
+            browse_folders: false,
             podcast_index_key: String::new(),
             podcast_index_secret: String::new(),
             skip_back_secs: default_skip_back(),
@@ -203,6 +209,8 @@ mod tests {
         settings.repeat = RepeatMode::One;
         settings.queue = vec![PathBuf::from("C:/Music/song.mp3")];
         settings.queue_index = Some(0);
+        settings.music_folders = vec![PathBuf::from("C:/Music")];
+        settings.browse_folders = true;
         settings.save_to(&path).unwrap();
 
         let loaded = Settings::load_from(&path);
@@ -212,6 +220,8 @@ mod tests {
         assert_eq!(loaded.repeat, RepeatMode::One);
         assert_eq!(loaded.queue.len(), 1);
         assert_eq!(loaded.queue_index, Some(0));
+        assert_eq!(loaded.music_folders, settings.music_folders);
+        assert!(loaded.browse_folders);
 
         fs::write(&path, "{not json").unwrap();
         let fallback = Settings::load_from(&path);
@@ -269,11 +279,15 @@ mod tests {
         object.remove("skip_back_secs");
         object.remove("skip_forward_secs");
         object.remove("tab");
+        object.remove("music_folders");
+        object.remove("browse_folders");
         object.remove("selected_show");
         object.remove("dismissed_update_sha");
         fs::write(&path, serde_json::to_string(&value).unwrap()).unwrap();
         let loaded = Settings::load_from(&path);
         assert_eq!(loaded.skip_back_secs, 15);
+        assert!(loaded.music_folders.is_empty());
+        assert!(!loaded.browse_folders);
         assert_eq!(loaded.skip_forward_secs, 30);
         assert_eq!(loaded.tab, Tab::Library);
         assert!(loaded.selected_show.is_empty());

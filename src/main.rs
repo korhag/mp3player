@@ -36,7 +36,12 @@ fn main() -> iced::Result {
         print_line(&config::data_dir().display().to_string());
         return Ok(());
     }
-    let paths = library::collect_audio_paths(&args);
+    // Keep directory selections intact across the single-instance handoff.
+    let paths: Vec<_> = args
+        .into_iter()
+        .filter_map(|path| std::path::absolute(path).ok())
+        .filter(|path| path.is_dir() || config::is_audio(path))
+        .collect();
     if !ipc::claim_instance(&paths) {
         return Ok(());
     }

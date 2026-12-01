@@ -1,19 +1,96 @@
 // ------------------------------------------------------------
 // Module: settings_view
-// Purpose: The Settings tab. Podcast Index credentials live here
-//          so saving a key is a deliberate step, not a hidden panel.
+// Purpose: Playback controls, favorite podcast transfers, and
+//          Podcast Index credentials.
 // ------------------------------------------------------------
 
+use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, pick_list, row, text, text_input};
 use iced::{Element, Length};
 
-use crate::app::{Message, PodcastMessage, State};
+use crate::app::{FavoritesTransferAction, Message, PodcastMessage, SettingsTab, State};
 use crate::config;
-use crate::podcast::{self, KeyStatus};
+use crate::podcast::{self, FavoriteItem, KeyStatus};
 use crate::settings::SkipAmount;
 use crate::theme::{self, AppPalette};
 
 pub fn view(state: &State, palette: AppPalette) -> Element<'_, Message> {
+    let mut tabs = row![].spacing(4);
+    for (tab, label) in [
+        (SettingsTab::Playback, "Playback"),
+        (SettingsTab::Favorites, "Favorites"),
+        (SettingsTab::PodcastIndex, "Podcast Index"),
+    ] {
+        let entry = button(text(label).size(13))
+            .padding([6, 12])
+            .on_press(Message::SetSettingsTab(tab));
+        tabs = tabs.push(if tab == state.settings_tab {
+            entry.style(theme::primary_button(palette))
+        } else {
+            entry.style(theme::quiet_button(palette))
+        });
+    }
+    let section = match state.settings_tab {
+        SettingsTab::Playback => playback(state, palette),
+        SettingsTab::Favorites => favorites(state, palette),
+        SettingsTab::PodcastIndex => podcast_index(state, palette),
+    };
+    let card = container(section)
+        .padding(16)
+        .width(Length::Fill)
+        .max_width(520)
+        .style(theme::surface_panel(palette));
+    column![tabs, super::list_scroll(card)]
+        .spacing(10)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+fn favorites(state: &State, palette: AppPalette) -> Element<'_, Message> {
+    let collection = &state.podcasts.collection;
+    let shows = collection.favorites.len();
+    let groups = collection
+        .groups
+        .iter()
+        .filter(|item| matches!(item, FavoriteItem::Group { .. }))
+        .count();
+    let show_label = if shows == 1 { "show" } else { "shows" };
+    let group_label = if groups == 1 { "group" } else { "groups" };
+    let available = !state.file_dialog_busy();
+    let mut body = column![
+        text("Favorite podcasts").size(20).color(palette.text),
+        text(format!("{shows} favorite {show_label} · {groups} {group_label}"))
+            .size(14)
+            .color(palette.text),
+        text("Use a Soundkeep JSON file to transfer your favorite shows and their groups. Import adds new shows and keeps your existing favorites in place.")
+            .size(13)
+            .color(palette.muted),
+        row![
+            button(text("Export favorites…").size(13))
+                .padding([8, 12])
+                .style(theme::primary_button(palette))
+                .on_press_maybe(available.then_some(Message::FavoritesTransfer(FavoritesTransferAction::Export))),
+            button(text("Import favorites…").size(13))
+                .padding([8, 12])
+                .style(theme::primary_button(palette))
+                .on_press_maybe(available.then_some(Message::FavoritesTransfer(FavoritesTransferAction::Import))),
+        ]
+        .spacing(8),
+    ]
+    .spacing(10);
+    if let Some(status) = &state.favorites_transfer_status {
+        body = body.push(
+            text(status)
+                .size(13)
+                .color(palette.text)
+                .wrapping(Wrapping::WordOrGlyph),
+        );
+    }
+    body.into()
+}
+
+fn podcast_index(state: &State, palette: AppPalette) -> Element<'_, Message> {
     let dirty = state.podcasts.key_input != state.podcasts.saved_key
         || state.podcasts.secret_input != state.podcasts.saved_secret;
     let mut body = column![
@@ -62,20 +139,13 @@ pub fn view(state: &State, palette: AppPalette) -> Element<'_, Message> {
             .size(12)
             .color(palette.muted),
     );
-    let podcast = container(body)
-        .padding(16)
-        .width(520)
-        .style(theme::surface_panel(palette));
-    container(column![playback_card(state, palette), podcast].spacing(12))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+    body.into()
 }
 
-fn playback_card(state: &State, palette: AppPalette) -> Element<'_, Message> {
+fn playback(state: &State, palette: AppPalette) -> Element<'_, Message> {
     let choices: Vec<SkipAmount> = config::SKIP_CHOICES.into_iter().map(SkipAmount).collect();
-    let body = column![
-        text("Playback").size(20).color(palette.text),
+    column![
+        text("Skip intervals").size(20).color(palette.text),
         skip_row(
             "Rewind",
             choices.clone(),
@@ -92,12 +162,8 @@ fn playback_card(state: &State, palette: AppPalette) -> Element<'_, Message> {
         ),
     ]
     .spacing(10)
-    .width(Length::Fill);
-    container(body)
-        .padding(16)
-        .width(520)
-        .style(theme::surface_panel(palette))
-        .into()
+    .width(Length::Fill)
+    .into()
 }
 
 fn skip_row<'a>(

@@ -4,15 +4,17 @@
 //          its new location.
 // ------------------------------------------------------------
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use iced::Task;
 use iced::widget::image;
 
+use crate::audio::Phase;
 use crate::config;
 use crate::library::{self, Track};
-use crate::queue::Step;
+use crate::queue::{Removed, Step};
 
 use super::{LoadMode, Message, State};
 
@@ -21,6 +23,10 @@ pub(crate) const MISSING_HINT: &str = "File not found - right-click > Locate fil
 impl State {
     pub(crate) fn on_tick(&mut self) -> Task<Message> {
         let snapshot = self.audio.snapshot();
+        if snapshot.awaiting_transport() {
+            // Position, duration, errors, and end events still describe an older command.
+            return Task::none();
+        }
         if self.saved.playback.is_some() {
             self.update_clip_playback(&snapshot);
             return Task::none();
@@ -41,7 +47,9 @@ impl State {
             self.end_armed = snapshot.active;
             if let Some(error) = snapshot.error {
                 self.note_open_error(error);
-            } else if !snapshot.loading {
+            } else if !snapshot.loading
+                && (self.status == "Opening stream..." || self.status.starts_with("Resuming at "))
+            {
                 self.status.clear();
             }
             return Task::none();
@@ -59,13 +67,13 @@ impl State {
             self.toggle_clip_playback(&snapshot);
             return Task::none();
         }
-        if snapshot.loading {
-            return Task::none();
-        }
-        if !snapshot.active || snapshot.empty {
+        let phase = snapshot.transport_phase();
+        if phase == Phase::Stopped
+            || (snapshot.empty && !snapshot.loading && !snapshot.awaiting_transport())
+        {
             return self.start_current();
         }
-        if snapshot.paused {
+        if phase == Phase::Paused {
             self.audio.resume();
         } else {
             self.sync_listening_memory();
@@ -115,7 +123,7 @@ impl State {
     }
 
     pub(crate) fn start_current(&mut self) -> Task<Message> {
-        self.begin_playback(true)
+        self.begin_playback(true, false)
     }
 
     // --------------------------------------------------------
@@ -125,11 +133,12 @@ impl State {
     //          not applied on top of an intentional restart.
     // --------------------------------------------------------
     pub(crate) fn start_from_beginning(&mut self) -> Task<Message> {
-        self.begin_playback(false)
+        self.begin_playback(false, false)
     }
 
-    fn begin_playback(&mut self, resume: bool) -> Task<Message> {
+    fn begin_playback(&mut self, resume: bool, paused: bool) -> Task<Message> {
         self.saved.playback = None;
+        self.status.clear();
         if let Some(track) = self.queue.current_mut()
             && track.podcast_episode.is_none()
             && !track.path.as_os_str().is_empty()
@@ -186,7 +195,7 @@ impl State {
             if let Some(track) = self.queue.current_mut() {
                 track.missing = false;
             }
-            self.audio.play(path, start_at);
+            self.audio.open_file(path, start_at, paused);
             self.persist();
             return Task::none();
         }
@@ -194,7 +203,7 @@ impl State {
             if start_at == Duration::ZERO {
                 self.status = "Opening stream...".to_string();
             }
-            self.audio.play_stream(url, start_at);
+            self.audio.open_stream(url, start_at, paused);
             self.persist();
             return Task::none();
         }
@@ -299,16 +308,128 @@ impl State {
     }
 
     pub(crate) fn remove_index(&mut self, index: usize) -> Task<Message> {
+        let removed = self.queue.remove_display(index);
+        self.finish_removal(removed)
+    }
+
+    pub(crate) fn remove_queued_paths(
+        &mut self,
+        paths: &[PathBuf],
+        is_folder: bool,
+    ) -> Task<Message> {
+        let removed = self.queue.remove_paths(paths, is_folder);
+        self.finish_removal(removed)
+    }
+
+    fn finish_removal(&mut self, removed: Removed) -> Task<Message> {
         self.menu = None;
-        let removed_current = self.queue.remove_display(index);
-        if self.queue.is_empty() {
-            self.stop_playback();
-            self.cover = None;
-        } else if removed_current {
-            return self.start_current();
+        if removed.count == 0 {
+            self.status = "No matching tracks in the queue.".to_string();
+            return Task::none();
         }
+        let count = track_count(removed.count);
+        let message = format!("Removed {count} from the queue.");
+        if removed.current {
+            self.refresh_cover();
+            if self.saved.playback.is_none() {
+                let phase = self.queue_phase();
+                if self.queue.is_empty() || phase == Phase::Stopped {
+                    self.stop_playback();
+                } else {
+                    let task = self.begin_playback(true, phase == Phase::Paused);
+                    if self.queue.current().is_some_and(|track| !track.missing) {
+                        self.status = message;
+                    }
+                    return task;
+                }
+            }
+        }
+        self.status = message;
         self.persist();
         Task::none()
+    }
+
+    fn queue_phase(&self) -> Phase {
+        self.audio.snapshot().transport_phase()
+    }
+
+    pub(crate) fn append_folder_tracks(
+        &mut self,
+        tracks: Vec<Track>,
+        interrupt: bool,
+        first_path: Option<&Path>,
+        already_queued: usize,
+        unavailable: usize,
+        explicit_files: &HashSet<PathBuf>,
+    ) -> Task<Message> {
+        self.menu = None;
+        if tracks.is_empty() && already_queued == 0 && unavailable == 0 {
+            self.status = "No supported audio files found.".to_string();
+            return Task::none();
+        }
+        let total = tracks.len();
+        let start = self.queue.len();
+        let added = self.queue.append_folder_tracks(tracks, explicit_files);
+        let skipped = already_queued + total - added;
+        let mut counts = Vec::new();
+        if added > 0 {
+            counts.push(format!("Added {} to the queue.", track_count(added)));
+        }
+        if skipped > 0 {
+            counts.push(format!("{} already queued.", track_count(skipped)));
+        }
+        if unavailable > 0 {
+            counts.push(format!(
+                "{} unavailable. Refresh folders to rescan.",
+                track_count(unavailable)
+            ));
+        }
+        let message = counts.join(" ");
+        let idle = self.saved.playback.is_none() && self.queue_phase() == Phase::Stopped;
+        if interrupt || (idle && added > 0) {
+            let preferred = first_path.and_then(|path| {
+                let from = if explicit_files.contains(&library::path_key(path)) {
+                    start
+                } else {
+                    0
+                };
+                self.queue.local_index_from(path, from)
+            });
+            let index = preferred.unwrap_or_else(|| {
+                let new_tracks = &self.queue.tracks()[start..];
+                start
+                    + new_tracks
+                        .iter()
+                        .position(|track| !track.missing)
+                        .unwrap_or(0)
+            });
+            if self.queue.select_display(index) {
+                let task = self.start_current();
+                if self.queue.current().is_some_and(|track| !track.missing) {
+                    self.status = message;
+                }
+                return task;
+            }
+        }
+        self.status = message;
+        if added > 0 {
+            self.persist();
+        }
+        Task::none()
+    }
+
+    pub(crate) fn play_folder_file(&mut self, track: Track) -> Task<Message> {
+        self.menu = None;
+        let index = self
+            .queue
+            .local_index_from(&track.path, 0)
+            .unwrap_or_else(|| {
+                let index = self.queue.len();
+                self.queue.push_many(vec![track]);
+                index
+            });
+        self.queue.select_display(index);
+        self.start_current()
     }
 
     pub(crate) fn finish_load(&mut self, tracks: Vec<Track>, mode: LoadMode) -> Task<Message> {
@@ -325,7 +446,7 @@ impl State {
             }
             LoadMode::Append { interrupt } => {
                 let start = self.queue.len();
-                let idle = !self.audio.snapshot().active;
+                let idle = self.saved.playback.is_none() && self.queue_phase() == Phase::Stopped;
                 self.queue.push_many(tracks);
                 if interrupt || idle {
                     let _ = self.queue.select_display(start);
@@ -409,5 +530,123 @@ impl State {
             }
         }
         self.status = error;
+    }
+}
+
+fn track_count(count: usize) -> String {
+    let noun = if count == 1 { "track" } else { "tracks" };
+    format!("{count} {noun}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_import_keeps_explicit_rows_and_plays_the_requested_occurrence() {
+        config::with_test_data(|directory| {
+            let mut state = State::from_settings(&crate::settings::Settings::default());
+            let song = directory.join("song.mp3");
+            let album = directory.join("album.flac");
+            let missing = directory.join("missing.mp3");
+            state
+                .queue
+                .push_many(vec![Track::from_path(&song), Track::from_path(&album)]);
+            let files = HashSet::from([library::path_key(&missing), library::path_key(&song)]);
+            let tracks = vec![
+                Track::load(&missing),
+                Track::from_path(&song),
+                Track::from_path(&album),
+                Track::from_path(&directory.join("new.flac")),
+            ];
+            let _ = state.append_folder_tracks(tracks, true, Some(&song), 0, 0, &files);
+            assert_eq!(state.queue.len(), 5);
+            assert_eq!(state.queue.current_display_index(), Some(3));
+            assert_eq!(state.queue.tracks()[4].title, "new");
+            let _ = state.append_folder_tracks(
+                vec![Track::from_path(&song)],
+                true,
+                Some(&album),
+                1,
+                0,
+                &files,
+            );
+            assert_eq!(state.queue.len(), 6);
+            assert_eq!(state.queue.current_display_index(), Some(1));
+        });
+    }
+
+    #[test]
+    fn rapid_folder_removals_follow_the_latest_transport_click() {
+        config::with_test_data(|directory| {
+            let mut state = State::from_settings(&crate::settings::Settings::default());
+            let playing = crate::audio::Snapshot {
+                active: true,
+                paused: false,
+                empty: false,
+                ..Default::default()
+            };
+            crate::audio::AudioHandle::with_stalled_worker(playing, |audio| {
+                state.audio = audio;
+                let mut tracks = Vec::new();
+                for name in ["first", "second", "third", "fourth"] {
+                    let mut track = Track::from_stream(name, "Show", "stream", Duration::ZERO);
+                    track.path = directory.join(name).join("audio.mp3");
+                    tracks.push(track);
+                }
+                state.queue.push_many(tracks);
+                let _ = state.toggle_play();
+                let _ = state.remove_queued_paths(&[directory.join("first")], true);
+                assert_eq!(state.queue.current().unwrap().title, "second");
+                assert_eq!(state.queue_phase(), Phase::Paused);
+                let _ = state.remove_queued_paths(&[directory.join("second")], true);
+                assert_eq!(state.queue_phase(), Phase::Paused);
+                let _ = state.toggle_play();
+                let _ = state.remove_queued_paths(&[directory.join("third")], true);
+                assert_eq!(state.queue.current().unwrap().title, "fourth");
+                assert_eq!(state.queue_phase(), Phase::Playing);
+            });
+        });
+    }
+
+    #[test]
+    fn editing_a_stopped_queue_keeps_it_idle_and_play_file_reuses_its_row() {
+        config::with_test_data(|directory| {
+            let mut state = State::from_settings(&crate::settings::Settings::default());
+            let jazz = directory.join("jazz");
+            let first = jazz.join("opening.flac");
+            let second = directory.join("encore.mp3");
+            state
+                .queue
+                .push_many(vec![Track::from_path(&first), Track::from_path(&second)]);
+            let _ = state.remove_queued_paths(&[jazz], true);
+            assert_eq!(state.queue.current().unwrap().path, second);
+            assert!(
+                !state.queue.current().unwrap().missing,
+                "stopped removal must not open the next file"
+            );
+            assert_eq!(state.status, "Removed 1 track from the queue.");
+
+            let _ = state.append_folder_tracks(vec![], false, Some(&second), 1, 0, &HashSet::new());
+            assert_eq!(state.queue.len(), 1);
+            assert!(!state.queue.current().unwrap().missing);
+            assert_eq!(state.status, "1 track already queued.");
+            let _ = state.append_folder_tracks(vec![], false, None, 0, 2, &HashSet::new());
+            assert_eq!(
+                state.status,
+                "2 tracks unavailable. Refresh folders to rescan."
+            );
+            let _ = state.append_folder_tracks(vec![], true, Some(&second), 1, 0, &HashSet::new());
+            assert!(
+                state.queue.current().unwrap().missing,
+                "interrupt should open the requested existing track"
+            );
+            let _ = state.play_folder_file(Track::from_path(&second));
+            assert_eq!(state.queue.len(), 1);
+            assert!(
+                state.queue.current().unwrap().missing,
+                "Play should try the file"
+            );
+        });
     }
 }

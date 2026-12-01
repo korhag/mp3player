@@ -158,3 +158,121 @@ fn turning_shuffle_off_keeps_sequential_neighbors() {
     assert!(matches!(queue.go_next(false), Step::Play));
     assert_eq!(queue.current_display_index(), Some(3));
 }
+
+#[test]
+fn folder_batches_append_only_new_files_in_the_requested_order() {
+    let mut queue = Queue::new();
+    queue.push_many(vec![Track::placeholder("music/track-1.mp3")]);
+    queue.set_shuffle(true);
+    let tracks = [
+        "music/album/track-3.mp3",
+        "music/track-1.mp3",
+        "music/album/track-3.mp3",
+        "music/track-2.mp3",
+    ];
+    assert_eq!(
+        queue.append_folder_tracks(tracks.map(Track::placeholder).into(), &HashSet::new()),
+        2
+    );
+    assert_eq!(queue.current_display_index(), Some(0));
+    assert!(queue.shuffle_enabled());
+    assert_eq!(
+        queue
+            .tracks()
+            .iter()
+            .map(|track| track.title.as_str())
+            .collect::<Vec<_>>(),
+        ["track-1", "track-3", "track-2"]
+    );
+    assert_eq!(
+        queue.append_folder_tracks(tracks.map(Track::placeholder).into(), &HashSet::new()),
+        0
+    );
+}
+
+#[test]
+fn removing_overlapping_folders_preserves_playback_neighbors_and_streams() {
+    let mut queue = Queue::new();
+    let paths = [
+        "rock/intro.mp3",
+        "rock-live/song.mp3",
+        "rock/disc/solo.mp3",
+        "rock/intro.mp3",
+        "jazz/tune.mp3",
+    ];
+    queue.push_many(paths.map(Track::placeholder).into());
+    queue.push_many(vec![Track::from_stream(
+        "Radio",
+        "",
+        "https://example.com/radio",
+        Duration::ZERO,
+    )]);
+    // The current track is in the removed folder and the custom next track
+    // follows the similarly named sibling in visible order.
+    queue.select_display(2);
+    queue.play_next(4);
+    let removed = queue.remove_paths(&["rock".into(), "rock/disc".into()], true);
+    assert_eq!(
+        removed,
+        Removed {
+            count: 3,
+            current: true
+        }
+    );
+    assert_eq!(queue.current().unwrap().title, "tune");
+    assert_eq!(queue.go_previous(Duration::ZERO), Step::Play);
+    assert_eq!(queue.current().unwrap().title, "song");
+    assert_eq!(queue.go_next(false), Step::Play);
+    assert_eq!(queue.go_next(false), Step::Play);
+    assert_eq!(queue.current().unwrap().title, "Radio");
+}
+
+#[test]
+fn exact_file_removal_repairs_the_cursor_and_handles_an_empty_queue() {
+    let mut queue = Queue::new();
+    let paths = ["a/song.mp3", "b/song.mp3", "a/song.mp3"];
+    queue.push_many(paths.map(Track::placeholder).into());
+    queue.select_display(1);
+    assert_eq!(
+        queue.remove_paths(&["a/song.mp3".into()], false),
+        Removed {
+            count: 2,
+            current: false
+        }
+    );
+    assert_eq!(queue.current_display_index(), Some(0));
+    assert_eq!(queue.current().unwrap().path, Path::new("b/song.mp3"));
+    assert_eq!(queue.remove_paths(&["a".into()], true), Removed::default());
+    assert_eq!(
+        queue.remove_paths(&["b".into()], true),
+        Removed {
+            count: 1,
+            current: true
+        }
+    );
+    assert!(queue.is_empty());
+    assert_eq!(queue.current_display_index(), None);
+}
+
+#[test]
+fn removal_at_end_of_playback_order_selects_the_last_survivor() {
+    let mut queue = sample(6);
+    queue.set_shuffle(true);
+    for _ in 0..5 {
+        assert_eq!(queue.go_next(false), Step::Play);
+    }
+    let last = queue.current().unwrap().path.clone();
+    queue.go_previous(Duration::ZERO);
+    let previous = queue.current().unwrap().path.clone();
+    queue.go_next(false);
+    let removed = queue.remove_paths(&[last], false);
+    assert_eq!(
+        removed,
+        Removed {
+            count: 1,
+            current: true
+        }
+    );
+    assert_eq!(queue.current().unwrap().path, previous);
+    assert_eq!(queue.go_next(false), Step::End);
+}

@@ -7,6 +7,23 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-30
+
+### Added
+
+- Browse saved music folders inside Library and see which songs are queued. Add a folder in order, shuffle whole folders, or shuffle individual songs.
+- Remove a folder’s songs from the queue in one action. Refresh or forget saved folders independently of playback.
+
+## [0.2.1] - 2026-11-30
+
+### Changed
+
+- Simplified first-time installation and removal on Windows, Linux, and macOS, with Soundkeep available from the application launcher.
+
+### Fixed
+
+- Windows setup checks for the required C++ build tools before building and can offer to install them.
+
 ## [0.2.0] - 2026-11-18
 
 ### Added

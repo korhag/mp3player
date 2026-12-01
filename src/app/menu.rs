@@ -21,8 +21,14 @@ use super::{Message, State};
 #[derive(Debug, Clone)]
 pub enum MenuTarget {
     Queue(usize),
+    /// None applies the folder actions to the entire folder library.
+    Folder(Option<PathBuf>),
+    FolderFile(PathBuf),
     Playlist(String),
-    Episode { feed_url: String, guid: String },
+    Episode {
+        feed_url: String,
+        guid: String,
+    },
     Show(String),
     Group(usize),
 }

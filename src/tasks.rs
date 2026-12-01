@@ -5,59 +5,50 @@
 //          window state so that file stays readable.
 // ------------------------------------------------------------
 
-use std::path::PathBuf;
-
 use iced::event::{self, Event};
 use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::window;
 use iced::{Subscription, Task};
 
-use crate::app::{LoadMode, Message, State};
+use crate::app::{FolderMessage, LoadMode, Message, State};
 use crate::config;
 use crate::ipc;
 use crate::library::{self, Track};
 
-// ------------------------------------------------------------
-// Function: load_tracks
-// Purpose: Reads metadata off the UI thread, then returns tracks.
-// ------------------------------------------------------------
-pub fn load_tracks(paths: Vec<PathBuf>, mode: LoadMode) -> Task<Message> {
-    Task::perform(
-        async move {
-            tokio::task::spawn_blocking(move || {
-                library::collect_audio_paths(&paths)
-                    .into_iter()
-                    .map(|path| Track::load(&path))
-                    .collect::<Vec<_>>()
-            })
-            .await
-            .unwrap_or_default()
-        },
-        move |tracks| Message::TracksLoaded { tracks, mode },
-    )
+#[derive(Clone, Copy)]
+pub enum Picker {
+    Files,
+    QueueFolder,
+    BrowseFolder,
 }
 
 // ------------------------------------------------------------
 // Function: pick_audio
 // Purpose: Opens a file or folder dialog for supported audio.
 // ------------------------------------------------------------
-pub fn pick_audio(folder: bool) -> Task<Message> {
+pub fn pick_audio(picker: Picker) -> Task<Message> {
     let extensions = config::EXTENSIONS.to_vec();
     Task::perform(
         async move {
             tokio::task::spawn_blocking(move || {
                 let dialog = rfd::FileDialog::new();
-                if folder {
-                    dialog.pick_folder().map(|path| vec![path])
-                } else {
-                    dialog.add_filter("Audio", &extensions).pick_files()
+                match picker {
+                    Picker::Files => dialog.add_filter("Audio", &extensions).pick_files(),
+                    Picker::QueueFolder | Picker::BrowseFolder => {
+                        dialog.pick_folder().map(|path| vec![path])
+                    }
                 }
             })
             .await
             .ok()
             .flatten()
         },
-        Message::PathsPicked,
+        move |paths| match picker {
+            Picker::BrowseFolder => Message::Folder(FolderMessage::PickedRoot(
+                paths.and_then(|paths| paths.into_iter().next()),
+            )),
+            _ => Message::PathsPicked(paths),
+        },
     )
 }
 
@@ -198,7 +189,7 @@ impl State {
                     } else {
                         format!("Loaded \"{name}\".")
                     };
-                    load_tracks(paths, LoadMode::ReplaceAndPlay)
+                    self.load_music_files(paths, LoadMode::ReplaceAndPlay)
                 }
             }
             Err(error) => {

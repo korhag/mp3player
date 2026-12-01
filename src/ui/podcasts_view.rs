@@ -12,7 +12,7 @@ use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, mouse_area, row, text, text_input};
 use iced::{Element, Event, Length, Point, Rectangle, Size, Vector};
 
-use crate::app::{MenuTarget, Message, PodcastMessage, SavedMessage, State};
+use crate::app::{MenuTarget, Message, PodcastMessage, SavedMessage, SettingsTab, State};
 use crate::audio::Phase;
 use crate::podcast::{
     self, DragItem, DropBand, DropSlot, DropTarget, Episode, EpisodeKey, FavoriteItem, FeedRefresh,
@@ -231,7 +231,7 @@ fn key_line(state: &State, palette: AppPalette) -> Element<'_, Message> {
         button(text("Open settings").size(12).color(palette.text))
             .padding([4, 8])
             .style(theme::quiet_button(palette))
-            .on_press(Message::SetTab(crate::app::Tab::Settings)),
+            .on_press(Message::SetSettingsTab(SettingsTab::PodcastIndex)),
     ]
     .spacing(8)
     .align_y(iced::Alignment::Center)

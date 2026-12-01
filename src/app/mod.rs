@@ -3,10 +3,12 @@
 // Purpose: Window state, messages, and which module handles each one.
 // ------------------------------------------------------------
 
+mod folders;
 mod menu;
 mod playback;
 mod podcasts;
 mod saved;
+mod settings;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -20,17 +22,19 @@ use iced::{Element, Point, Size, Subscription, Task, Theme};
 use crate::audio::AudioHandle;
 use crate::config;
 use crate::library::{self, PlaylistEntry};
-use crate::podcast::PodcastState;
+use crate::podcast::{FavoritesTransfer, PodcastState};
 use crate::queue::Queue;
 use crate::settings::Settings;
 use crate::theme::{self, ThemeId};
 use crate::ui;
 
 pub use crate::settings::Tab;
+pub use folders::FolderMessage;
 pub use menu::{MenuState, MenuTarget};
 pub use podcasts::PodcastMessage;
 pub use saved::{ClipField, DeleteSaved, SavedMessage, SavedSection, TransferAction};
 pub(crate) use saved::{Dialog as SavedDialog, item_text as saved_item_text};
+pub use settings::{FavoritesTransferAction, SettingsTab};
 
 static STARTUP: OnceLock<Vec<PathBuf>> = OnceLock::new();
 
@@ -77,10 +81,7 @@ pub enum Message {
     AddFiles,
     AddFolder,
     PathsPicked(Option<Vec<PathBuf>>),
-    TracksLoaded {
-        tracks: Vec<crate::library::Track>,
-        mode: LoadMode,
-    },
+    Folder(FolderMessage),
     PlaylistNameChanged(String),
     SavePlaylist,
     LoadPlaylist(String),
@@ -100,11 +101,12 @@ pub enum Message {
     PlayNext(usize),
     Reveal(PathBuf),
     LocateTrack(usize),
-    TrackLocated {
-        index: usize,
-        path: Option<PathBuf>,
-    },
+    TrackLocated { index: usize, path: Option<PathBuf> },
     SetTab(Tab),
+    SetSettingsTab(SettingsTab),
+    FavoritesTransfer(FavoritesTransferAction),
+    FavoritesExportFinished(Result<Option<PathBuf>, String>),
+    FavoritesImportFinished(Result<Option<FavoritesTransfer>, String>),
     Podcast(PodcastMessage),
     Saved(SavedMessage),
     UpdateFound(Option<crate::update::Offer>),
@@ -119,6 +121,7 @@ pub enum Message {
 pub struct State {
     pub(crate) audio: AudioHandle,
     pub(crate) queue: Queue,
+    pub(crate) folders: folders::FolderBrowser,
     pub(crate) playlists: Vec<PlaylistEntry>,
     pub(crate) playlist_name: String,
     pub(crate) rename_target: Option<String>,
@@ -132,6 +135,9 @@ pub struct State {
     pub(crate) cover: Option<image::Handle>,
     pub(crate) status: String,
     pub(crate) tab: Tab,
+    pub(crate) settings_tab: SettingsTab,
+    pub(crate) favorites_transfer_busy: bool,
+    pub(crate) favorites_transfer_status: Option<String>,
     /// Last favorite feed. A search preview does not replace it.
     pub(crate) saved_show: String,
     pub(crate) cursor: Point,
@@ -210,16 +216,7 @@ fn boot() -> (State, Task<Message>) {
     if state.tab == Tab::Podcasts {
         tasks.push(state.refresh_open_show());
     }
-    if !startup.is_empty() {
-        tasks.push(crate::tasks::load_tracks(startup, LoadMode::ReplaceAndPlay));
-    } else if !settings.queue.is_empty() {
-        tasks.push(crate::tasks::load_tracks(
-            settings.queue.clone(),
-            LoadMode::Restore {
-                index: settings.queue_index,
-            },
-        ));
-    }
+    tasks.push(state.restore_music(startup, &settings));
     if crate::podcast::credentials(&settings.podcast_index_key, &settings.podcast_index_secret)
         .is_some()
     {
@@ -303,21 +300,14 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             }
         }
         Message::RemoveIndex(index) => state.remove_index(index),
-        Message::ClearQueue => {
-            state.menu = None;
-            state.queue.clear();
-            state.stop_playback();
-            state.cover = None;
-            state.persist();
-            Task::none()
-        }
-        Message::AddFiles => crate::tasks::pick_audio(false),
-        Message::AddFolder => crate::tasks::pick_audio(true),
+        Message::ClearQueue => state.clear_music_queue(),
+        Message::AddFiles => crate::tasks::pick_audio(crate::tasks::Picker::Files),
+        Message::AddFolder => crate::tasks::pick_audio(crate::tasks::Picker::QueueFolder),
         Message::PathsPicked(Some(paths)) => {
-            crate::tasks::load_tracks(paths, LoadMode::Append { interrupt: false })
+            state.import_music(paths, LoadMode::Append { interrupt: false })
         }
         Message::PathsPicked(None) => Task::none(),
-        Message::TracksLoaded { tracks, mode } => state.finish_load(tracks, mode),
+        Message::Folder(message) => state.folder_message(message),
         Message::PlaylistNameChanged(name) => {
             state.playlist_name = name;
             Task::none()
@@ -359,10 +349,10 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::ExternalPaths(paths) => {
-            crate::tasks::load_tracks(paths, LoadMode::Append { interrupt: true })
+            state.import_music(paths, LoadMode::Append { interrupt: true })
         }
         Message::FilesDropped(path) => {
-            crate::tasks::load_tracks(vec![path], LoadMode::Append { interrupt: false })
+            state.import_music(vec![path], LoadMode::Append { interrupt: false })
         }
         Message::WindowClose => {
             state.sync_listening_memory();
@@ -423,6 +413,19 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
                 Task::none()
             }
         }
+        Message::SetSettingsTab(tab) => {
+            state.open_settings(tab);
+            Task::none()
+        }
+        Message::FavoritesTransfer(action) => state.transfer_favorites(action),
+        Message::FavoritesExportFinished(result) => {
+            state.finish_favorites_export(result);
+            Task::none()
+        }
+        Message::FavoritesImportFinished(result) => {
+            state.finish_favorites_import(result);
+            Task::none()
+        }
         Message::Podcast(message) => state.podcast(message),
         Message::Saved(message) => state.handle_saved(message),
         Message::UpdateFound(offer) => {
@@ -479,6 +482,7 @@ impl State {
         Self {
             audio: AudioHandle::start(settings.volume),
             queue,
+            folders: folders::FolderBrowser::from_settings(settings),
             playlists: library::list(&config::playlist_dir()).unwrap_or_default(),
             playlist_name: String::new(),
             rename_target: None,
@@ -492,6 +496,9 @@ impl State {
             cover: None,
             status: podcasts.collection_error.clone().unwrap_or_default(),
             tab: settings.tab,
+            settings_tab: SettingsTab::default(),
+            favorites_transfer_busy: false,
+            favorites_transfer_status: None,
             saved_show,
             cursor: Point::ORIGIN,
             menu: None,
@@ -528,7 +535,11 @@ impl State {
     }
 
     pub(crate) fn persist(&self) {
-        let (queue, queue_index) = self.queue.persistable_paths();
+        let (queue, queue_index) = self
+            .folders
+            .restoring_queue
+            .clone()
+            .unwrap_or_else(|| self.queue.persistable_paths());
         let settings = Settings {
             theme: self.theme_id,
             volume: self.volume,
@@ -536,6 +547,13 @@ impl State {
             repeat: self.queue.repeat_mode(),
             queue,
             queue_index,
+            music_folders: self
+                .folders
+                .roots
+                .iter()
+                .map(|root| root.path.clone())
+                .collect(),
+            browse_folders: self.folders.show_browser,
             podcast_index_key: self.podcasts.saved_key.clone(),
             podcast_index_secret: self.podcasts.saved_secret.clone(),
             skip_back_secs: self.skip_back_secs,

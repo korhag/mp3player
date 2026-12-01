@@ -32,7 +32,7 @@ pub fn view(state: &State, palette: AppPalette) -> Element<'_, Message> {
         None => (
             state.queue.current(),
             state.cover.as_ref(),
-            snapshot.active && !snapshot.paused,
+            snapshot.transport_phase() == crate::audio::Phase::Playing,
             snapshot.loading.then_some("Loading stream…"),
         ),
     };

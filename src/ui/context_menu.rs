@@ -54,6 +54,8 @@ fn items(state: &State) -> Vec<(String, Message, bool)> {
     };
     match &menu.target {
         MenuTarget::Queue(index) => queue_items(state, *index),
+        MenuTarget::Folder(path) => super::folders_view::folder_menu(state, path.as_deref()),
+        MenuTarget::FolderFile(path) => super::folders_view::file_menu(state, path),
         MenuTarget::Playlist(name) => vec![
             (
                 "Load".to_string(),

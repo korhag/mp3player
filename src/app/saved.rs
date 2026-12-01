@@ -571,7 +571,7 @@ impl State {
     }
 
     fn transfer_saved(&mut self, action: TransferAction) -> Task<Message> {
-        if self.saved.transfer_busy || self.saved.mp3_busy {
+        if self.file_dialog_busy() {
             return Task::none();
         }
         self.saved.transfer_busy = true;

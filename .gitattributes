@@ -1,3 +1,6 @@
+# Shell scripts must keep Unix line endings on every platform.
+*.sh text eol=lf
+
 # Image and icon files are binary. This stops Git from rewriting
 # line endings, which would corrupt them on Windows.
 *.ico binary

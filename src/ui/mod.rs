@@ -5,7 +5,13 @@
 
 mod context_menu;
 mod controls;
+mod folder_counts;
+mod folders_view;
+#[cfg(test)]
+mod folders_view_tests;
 mod footer;
+#[cfg(test)]
+pub(crate) use folders_view_tests::folders_view_qa;
 mod icons;
 mod now_playing;
 mod playlists_view;
@@ -15,15 +21,20 @@ mod pointer;
 mod queue_view;
 mod saved_view;
 mod settings_view;
+#[cfg(test)]
+mod settings_view_tests;
+#[cfg(test)]
+pub(crate) use settings_view_tests::settings_view_qa;
 mod tabs;
 mod update_prompt;
 
 use iced::widget::scrollable::Scrollbar;
-use iced::widget::{column, container, row, scrollable, stack};
+use iced::widget::{column, container, scrollable, stack};
 use iced::{Element, Length};
 
 use crate::app::{Message, State, Tab};
 use crate::theme;
+pub(crate) use folder_counts::FolderCounts;
 
 // ------------------------------------------------------------
 // Function: view
@@ -32,23 +43,7 @@ use crate::theme;
 pub fn view(state: &State) -> Element<'_, Message> {
     let palette = state.theme_id.palette();
     let body = match state.tab {
-        Tab::Library => row![
-            playlists_view::view(
-                &state.playlists,
-                &state.playlist_name,
-                state.rename_target.as_deref(),
-                &state.rename_text,
-                palette,
-            ),
-            queue_view::view(
-                state.queue.tracks(),
-                state.queue.current_display_index(),
-                palette
-            ),
-        ]
-        .spacing(12)
-        .height(Length::Fill)
-        .into(),
+        Tab::Library => folders_view::library(state, palette),
         Tab::Podcasts => podcasts_view::view(state, palette),
         Tab::Saved => saved_view::view(state, palette),
         Tab::Settings => settings_view::view(state, palette),

@@ -1,3 +1,4 @@
+mod favorites_transfer;
 mod transfer;
 
 use std::fs::{self, File};
@@ -12,6 +13,7 @@ use crate::config;
 
 use super::{Episode, FavoriteItem, Show, load_favorites, load_groups, reconcile, same_episode};
 
+pub use favorites_transfer::{FavoritesImportCounts, FavoritesTransfer};
 pub use transfer::{MergeCounts, Transfer};
 
 const VERSION: u32 = 1;

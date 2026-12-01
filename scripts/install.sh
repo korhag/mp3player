@@ -7,10 +7,7 @@
 #          installs still use sudo, and only after a prompt.
 #
 # Usage:
-#   ./scripts/install.sh
-#   ./scripts/install.sh --no-prompt
-#   ./scripts/install.sh --default-app
-#   ./scripts/install.sh --from-app
+#   bash scripts/install.sh [--no-prompt] [--default-app]
 #
 # Re-run the script to upgrade an existing install.
 # --from-app is the in-app upgrade: no questions, then reopen Soundkeep.
@@ -23,12 +20,24 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NO_PROMPT=0
 SET_DEFAULT=0
 FROM_APP=0
+UNINSTALL=0
+DELETE_DATA=0
+
+if [[ "$(basename "${BASH_SOURCE[0]}")" == "uninstall-soundkeep" ]]; then
+    UNINSTALL=1
+fi
 
 for arg in "$@"; do
     case "$arg" in
         --no-prompt) NO_PROMPT=1 ;;
         --default-app) SET_DEFAULT=1 ;;
         --from-app) FROM_APP=1; NO_PROMPT=1 ;;
+        --uninstall) UNINSTALL=1 ;;
+        --delete-data) DELETE_DATA=1 ;;
+        --help)
+            echo "Usage: bash scripts/install.sh [--no-prompt] [--default-app]"
+            echo "Linux removal: ~/.local/bin/uninstall-soundkeep [--no-prompt] [--delete-data]"
+            exit 0 ;;
         *)
             echo "Unknown option: $arg" >&2
             exit 1
@@ -59,6 +68,45 @@ ask_yes() {
     read -r -p "$prompt [y/N] " answer || true
     [[ "$answer" =~ ^[yY] ]]
 }
+
+DATA_HOME="${SOUNDKEEP_INSTALL_DATA_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}}"
+[[ "$DATA_HOME" == /* ]] || DATA_HOME="$HOME/.local/share"
+BIN="$HOME/.local/bin/soundkeep"
+HELPER="$HOME/.local/bin/uninstall-soundkeep"
+DESKTOP="$DATA_HOME/applications/soundkeep.desktop"
+ICON="$DATA_HOME/soundkeep-install/soundkeep.png"
+
+if [[ "$UNINSTALL" -eq 1 ]]; then
+    if [[ "$(uname -s)" != "Linux" ]]; then
+        echo "On macOS, remove Soundkeep.app from ~/Applications in Finder." >&2
+        exit 1
+    fi
+    data_dir=""
+    if [[ -x "$BIN" ]]; then
+        data_dir="$(XDG_DATA_HOME="$DATA_HOME" "$BIN" --print-data-dir 2>/dev/null || true)"
+    fi
+    [[ -n "$data_dir" ]] || data_dir="$DATA_HOME/soundkeep"
+    if [[ "$data_dir" != /* || "$data_dir" == / || "$data_dir" == "$HOME" || "$data_dir" == "$DATA_HOME" ]]; then
+        echo "Cannot safely identify the Soundkeep data directory: $data_dir" >&2
+        exit 1
+    fi
+    if [[ -d "$data_dir" && "$DELETE_DATA" -eq 0 ]] && ask_yes "Delete playlists, settings, and downloads in $data_dir?"; then
+        DELETE_DATA=1
+    fi
+    rm -f "$BIN" "$DESKTOP" "$ICON" "$HELPER" "$HOME/.local/share/icons/hicolor/256x256/apps/soundkeep.png"
+    rmdir "$DATA_HOME/soundkeep-install" 2>/dev/null || true
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database "$DATA_HOME/applications" || true
+    fi
+    if [[ "$DELETE_DATA" -eq 1 && -d "$data_dir" ]]; then
+        rm -rf -- "$data_dir"
+        echo "Deleted Soundkeep data: $data_dir"
+    else
+        echo "Kept Soundkeep data: $data_dir"
+    fi
+    echo "Soundkeep was removed."
+    exit 0
+fi
 
 need_pkg_config() {
     if ! command -v pkg-config >/dev/null 2>&1; then
@@ -135,12 +183,14 @@ install_macos() {
     fi
 
     local app="$HOME/Applications/Soundkeep.app"
-    close_running_player
-    rm -rf "$app"
-    mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-    cp "$ROOT/target/release/soundkeep" "$app/Contents/MacOS/soundkeep"
-    chmod 755 "$app/Contents/MacOS/soundkeep"
-    cat > "$app/Contents/Info.plist" <<EOF
+    mkdir -p "$HOME/Applications"
+    local stage
+    stage="$(mktemp -d "$HOME/Applications/.soundkeep.XXXXXXXX")"
+    local bundle="$stage/Soundkeep.app"
+    mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
+    cp "$BUILT_BINARY" "$bundle/Contents/MacOS/soundkeep"
+    chmod 755 "$bundle/Contents/MacOS/soundkeep"
+    cat > "$bundle/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -151,26 +201,31 @@ install_macos() {
   <key>CFBundleVersion</key><string>${version}</string>
   <key>CFBundleShortVersionString</key><string>${version}</string>
   <key>CFBundleExecutable</key><string>soundkeep</string>
-  <key>CFBundleIconFile</key><string>soundkeep</string>
+  <key>CFBundleIconFile</key><string>soundkeep.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>
 EOF
-    if command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
-        local iconset
-        iconset="$(mktemp -d)/soundkeep.iconset"
-        mkdir -p "$iconset"
-        sips -z 256 256 "$ROOT/assets/icon.png" --out "$iconset/icon_256x256.png" >/dev/null || true
-        sips -z 512 512 "$ROOT/assets/icon.png" --out "$iconset/icon_512x512.png" >/dev/null || true
-        if ! iconutil -c icns "$iconset" -o "$app/Contents/Resources/soundkeep.icns"; then
-            cp "$ROOT/assets/icon.png" "$app/Contents/Resources/soundkeep.png" || true
-        fi
-        rm -rf "$(dirname "$iconset")"
-    else
-        cp "$ROOT/assets/icon.png" "$app/Contents/Resources/soundkeep.png" || true
+    local iconset="$stage/soundkeep.iconset"
+    mkdir -p "$iconset"
+    local size
+    for size in 16 32 128 256 512; do
+        sips -z "$size" "$size" "$ROOT/assets/icon.png" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+        sips -z "$((size * 2))" "$((size * 2))" "$ROOT/assets/icon.png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+    done
+    iconutil -c icns "$iconset" -o "$bundle/Contents/Resources/soundkeep.icns"
+    close_running_player
+    if [[ -e "$app" ]]; then
+        mv "$app" "$stage/previous.app"
     fi
+    if ! mv "$bundle" "$app"; then
+        [[ ! -e "$stage/previous.app" ]] || mv "$stage/previous.app" "$app"
+        echo "Could not install the app bundle." >&2
+        exit 1
+    fi
+    rm -rf "$stage"
     local lsregister="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
     if [[ -x "$lsregister" ]]; then
         "$lsregister" -f "$app" || true
@@ -183,9 +238,18 @@ EOF
     fi
 }
 
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+[[ "$TARGET_DIR" == /* ]] || TARGET_DIR="$ROOT/$TARGET_DIR"
+BUILT_BINARY="$TARGET_DIR/release/soundkeep"
+
 if [[ "$(uname -s)" == "Darwin" ]]; then
     install_macos
     exit 0
+fi
+
+if [[ "$(uname -s)" != "Linux" ]]; then
+    echo "This installer supports Linux and macOS." >&2
+    exit 1
 fi
 
 echo "Soundkeep install"
@@ -215,6 +279,10 @@ if need_pkg_config; then
     fi
 fi
 
+if ! command -v cargo >/dev/null 2>&1 && [[ -f "$HOME/.cargo/env" ]]; then
+    # shellcheck disable=SC1091
+    source "$HOME/.cargo/env"
+fi
 if ! command -v cargo >/dev/null 2>&1; then
     echo "Rust (cargo) was not found."
     if [[ "$NO_PROMPT" -eq 1 ]] || ! ask_yes "Install Rust with rustup?"; then
@@ -231,16 +299,46 @@ echo "Building release binary..."
 
 mkdir -p \
     "$HOME/.local/bin" \
-    "$HOME/.local/share/applications" \
-    "$HOME/.local/share/icons/hicolor/256x256/apps"
+    "$DATA_HOME/applications" \
+    "$DATA_HOME/soundkeep-install"
 
+staged_bin="$(mktemp "$HOME/.local/bin/.soundkeep.XXXXXXXX")"
+install -m 755 "$BUILT_BINARY" "$staged_bin"
 close_running_player
-install -m 755 "$ROOT/target/release/soundkeep" "$HOME/.local/bin/soundkeep"
-install -m 644 "$ROOT/assets/icon.png" "$HOME/.local/share/icons/hicolor/256x256/apps/soundkeep.png"
-install -m 644 "$ROOT/packaging/linux/soundkeep.desktop" "$HOME/.local/share/applications/soundkeep.desktop"
+mv -f "$staged_bin" "$BIN"
+install -m 644 "$ROOT/assets/icon.png" "$ICON"
+
+# Desktop Entry values are not shell commands. Escape their reserved characters.
+desktop_exec="$BIN"
+desktop_exec="${desktop_exec//\\/\\\\\\\\}"
+desktop_exec="${desktop_exec//\"/\\\\\"}"
+desktop_exec="${desktop_exec//\$/\\\\\$}"
+desktop_exec="${desktop_exec//\`/\\\\\`}"
+desktop_exec="${desktop_exec//%/%%}"
+desktop_icon="${ICON//\\/\\\\}"
+desktop_icon="${desktop_icon//$'\n'/\\n}"
+while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    case "$line" in
+        Exec=*) printf 'Exec="%s" %%F\n' "$desktop_exec" ;;
+        Icon=*) printf 'Icon=%s\n' "$desktop_icon" ;;
+        *) printf '%s\n' "$line" ;;
+    esac
+done < "$ROOT/packaging/linux/soundkeep.desktop" > "$DESKTOP"
+
+# Embed the installation data path so removal works even if XDG_DATA_HOME changes.
+{
+    printf '#!/usr/bin/env bash\nexport SOUNDKEEP_INSTALL_DATA_HOME=%q\n' "$DATA_HOME"
+    tail -n +2 "${BASH_SOURCE[0]}"
+} > "$HELPER"
+chmod 755 "$HELPER"
+rm -f "$HOME/.local/share/icons/hicolor/256x256/apps/soundkeep.png"
+if [[ "$DESKTOP" != "$HOME/.local/share/applications/soundkeep.desktop" ]]; then
+    rm -f "$HOME/.local/share/applications/soundkeep.desktop"
+fi
 
 if command -v update-desktop-database >/dev/null 2>&1; then
-    update-desktop-database "$HOME/.local/share/applications" || true
+    update-desktop-database "$DATA_HOME/applications" || true
 fi
 # A failed rebuild is not an install error. GTK still finds the icon
 # by scanning the folder. The shared hicolor theme often cannot be
@@ -277,7 +375,7 @@ fi
 echo
 echo "Installed Soundkeep to $HOME/.local/bin/soundkeep"
 echo "Open it from the application menu, or right-click an audio file and choose Open with."
-echo "To remove it, run ./scripts/uninstall.sh"
+printf 'To remove it, run: %q\n' "$HELPER"
 
 if [[ "$FROM_APP" -eq 1 ]]; then
     echo "Opening Soundkeep..."
