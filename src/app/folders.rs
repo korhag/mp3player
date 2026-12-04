@@ -15,6 +15,8 @@ pub enum FolderMessage {
     AddRoot,
     PickedRoot(Option<PathBuf>),
     Toggle(PathBuf),
+    ExpandAll,
+    CollapseAll,
     Add {
         folder: Option<PathBuf>,
         order: FolderOrder,
@@ -540,6 +542,17 @@ impl State {
                     self.folders.expanded.insert(path);
                 }
             }
+            ExpandAll => {
+                for tree in self
+                    .folders
+                    .roots
+                    .iter()
+                    .filter_map(|root| root.tree.as_deref())
+                {
+                    expand_tree(tree, &mut self.folders.expanded);
+                }
+            }
+            CollapseAll => self.folders.expanded.clear(),
             Refresh => {
                 self.menu = None;
                 return self.refresh_roots(self.folders.root_paths());
@@ -712,6 +725,13 @@ impl State {
                 }
             },
         }
+    }
+}
+
+fn expand_tree(node: &FolderNode, expanded: &mut HashSet<PathBuf>) {
+    expanded.insert(node.path.clone());
+    for child in &node.children {
+        expand_tree(child, expanded);
     }
 }
 

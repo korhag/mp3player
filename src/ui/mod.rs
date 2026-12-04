@@ -11,7 +11,7 @@ mod folders_view;
 mod folders_view_tests;
 mod footer;
 #[cfg(test)]
-pub(crate) use folders_view_tests::folders_view_qa;
+pub(crate) use folders_view_tests::{folders_view_click, folders_view_qa};
 mod icons;
 mod now_playing;
 mod playlists_view;

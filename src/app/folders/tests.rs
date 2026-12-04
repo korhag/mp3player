@@ -284,5 +284,101 @@ fn folder_browser_actions_fit_the_minimum_window() {
             .queue
             .push_many(vec![library::Track::from_path(&file)]);
         crate::ui::folders_view_qa(&mut state, &root);
+        state.theme_id = crate::theme::ThemeId::CatppuccinLatte;
+        crate::ui::folders_view_qa(&mut state, &root);
+    });
+}
+
+#[test]
+fn folder_controls_change_the_queue_and_expand_nested_folders() {
+    config::with_test_data(|data| {
+        let root = data.join("Music");
+        let album = root.join("Album");
+        let disc = album.join("Disc");
+        let first = song(&root, "01.wav");
+        let second = song(&album, "02.wav");
+        let third = song(&disc, "03.wav");
+        let other_root = data.join("Other music");
+        let fourth = song(&other_root, "04.wav");
+        let outside = song(&data.join("Loose"), "outside.wav");
+        let mut state = State::from_settings(&Settings::default());
+        dispatch(&mut state, Message::Folder(FolderMessage::ShowFolders));
+        dispatch(
+            &mut state,
+            Message::Folder(FolderMessage::PickedRoot(Some(root.clone()))),
+        );
+        let scan = update(
+            &mut state,
+            Message::Folder(FolderMessage::PickedRoot(Some(other_root.clone()))),
+        );
+        assert!(crate::ui::folders_view_click(&state, "Add all to queue", false).is_empty());
+        finish(&mut state, scan);
+        state
+            .queue
+            .push_many(vec![library::Track::from_path(&outside)]);
+
+        let click = |state: &mut State, label: &str, dot: bool| {
+            let mut messages = crate::ui::folders_view_click(state, label, dot);
+            assert_eq!(messages.len(), 1, "Clicking {label}: {messages:?}");
+            dispatch(state, messages.remove(0));
+        };
+
+        click(&mut state, "Collapse all", false);
+        assert!(state.folders.expanded.is_empty());
+        click(&mut state, "Music", false);
+        assert!(state.folders.expanded.contains(&root));
+        assert!(!state.folders.expanded.contains(&album));
+        assert!(!state.folders.expanded.contains(&disc));
+        click(&mut state, "Expand all", false);
+        for path in [&root, &album, &disc, &other_root] {
+            assert!(state.folders.expanded.contains(path));
+        }
+
+        assert!(matches!(
+            crate::ui::folders_view_click(&state, "Music", true).as_slice(),
+            [Message::Folder(FolderMessage::Add { folder: Some(path), order: FolderOrder::InOrder })] if path == &root
+        ));
+        click(&mut state, "01.wav", true);
+        assert_eq!(queued(&state), [outside.clone(), first.clone()]);
+        assert!(matches!(
+            crate::ui::folders_view_click(&state, "Music", true).as_slice(),
+            [Message::Folder(FolderMessage::Add { folder: Some(path), order: FolderOrder::InOrder })] if path == &root
+        ));
+        click(&mut state, "Music", true);
+        assert_eq!(
+            queued(&state),
+            [
+                outside.clone(),
+                first.clone(),
+                second.clone(),
+                third.clone()
+            ]
+        );
+        assert!(matches!(
+            crate::ui::folders_view_click(&state, "01.wav", true).as_slice(),
+            [Message::Folder(FolderMessage::RemoveFile(path))] if path == &first
+        ));
+        click(&mut state, "01.wav", true);
+        assert!(!queued(&state).contains(&first));
+        click(&mut state, "01.wav", true);
+        state
+            .queue
+            .push_many(vec![library::Track::from_path(&first)]);
+        assert!(matches!(
+            crate::ui::folders_view_click(&state, "Music", true).as_slice(),
+            [Message::Folder(FolderMessage::Remove { folder: Some(path) })] if path == &root
+        ));
+        click(&mut state, "Music", true);
+        assert_eq!(queued(&state), [outside.clone()]);
+
+        click(&mut state, "Add all to queue", false);
+        assert_eq!(
+            queued(&state),
+            [outside.clone(), first, second, third, fourth]
+        );
+        assert!(crate::ui::folders_view_click(&state, "Add all to queue", false).is_empty());
+        click(&mut state, "Remove all from queue", false);
+        assert_eq!(queued(&state), [outside]);
+        assert!(crate::ui::folders_view_click(&state, "Remove all from queue", false).is_empty());
     });
 }

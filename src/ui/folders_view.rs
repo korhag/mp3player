@@ -1,9 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use iced::border::{Border, Radius};
 use iced::widget::text::Wrapping;
-use iced::widget::{Column, Space, button, column, container, mouse_area, row, text, tooltip};
-use iced::{Element, Length, Padding};
+use iced::widget::{
+    Column, Space, button, column, container, mouse_area, row, stack, text, tooltip,
+};
+use iced::{Background, Color, Element, Length, Padding};
 
 use crate::app::{FolderMessage, MenuTarget, Message, State};
 use crate::library::{FolderNode, FolderOrder, path_key};
@@ -82,11 +86,53 @@ fn browser<'a>(state: &'a State, palette: AppPalette) -> Element<'a, Message> {
         .padding(12)
     } else {
         let counts = state.folders.counts.get(state);
+        let can_add = can_add_all(state)
+            && roots.iter().enumerate().any(|(index, root)| {
+                root.tree.as_ref().is_some_and(|tree| {
+                    let queued = counts.available[index]
+                        .get(&root.path)
+                        .copied()
+                        .unwrap_or(0);
+                    queued < tree.track_count()
+                })
+            });
+        let can_remove = roots
+            .iter()
+            .any(|root| counts.queued_folders.contains(&path_key(&root.path)));
+        let can_expand = roots.iter().any(|root| root.tree.is_some());
+        let active_color = queue_color(palette);
         let all = mouse_area(
             row![
                 text("All folders").size(18).color(palette.text),
+                toolbar_button("Expand all", FolderMessage::ExpandAll, can_expand, palette),
+                toolbar_button(
+                    "Collapse all",
+                    FolderMessage::CollapseAll,
+                    !state.folders.expanded.is_empty(),
+                    palette,
+                ),
                 Space::new().width(Length::Fill),
-                add_button("Add all to queue", None, can_add_all(state), palette),
+                toolbar_button(
+                    "Add all to queue",
+                    FolderMessage::Add {
+                        folder: None,
+                        order: FolderOrder::InOrder,
+                    },
+                    can_add,
+                    palette,
+                ),
+                tooltip(
+                    toolbar_button(
+                        "Remove all from queue",
+                        FolderMessage::Remove { folder: None },
+                        can_remove,
+                        palette,
+                    ),
+                    text("Remove queued tracks from all listed folders").size(12),
+                    tooltip::Position::Top,
+                )
+                .delay(Duration::from_millis(400))
+                .style(theme::surface_panel(palette)),
                 actions(MenuTarget::Folder(None), "All folder actions", palette),
             ]
             .align_y(iced::Alignment::Center)
@@ -101,6 +147,7 @@ fn browser<'a>(state: &'a State, palette: AppPalette) -> Element<'a, Message> {
                 queued_files: &counts.files,
                 available: &counts.available[index],
                 palette,
+                active_color,
             };
             let tree = root.tree.as_deref();
             rows = rows.push(view.folder_row(&root.path, tree, 0, root.scanning));
@@ -137,6 +184,7 @@ struct TreeView<'a> {
     queued_files: &'a HashSet<PathBuf>,
     available: &'a HashMap<PathBuf, usize>,
     palette: AppPalette,
+    active_color: Color,
 }
 
 impl TreeView<'_> {
@@ -162,6 +210,7 @@ impl TreeView<'_> {
                 depth,
                 self.queued_files.contains(&path_key(path)),
                 self.palette,
+                self.active_color,
             ));
         }
         for child in &node.children {
@@ -200,10 +249,6 @@ impl TreeView<'_> {
                 "Unavailable"
             });
         }
-        if queued > 0 {
-            status.push_str(&format!(" · {queued} queued"));
-        }
-
         let mut label =
             column![text(name(path)).size(14).wrapping(Wrapping::WordOrGlyph)].width(Length::Fill);
         if depth == 0 {
@@ -231,15 +276,42 @@ impl TreeView<'_> {
         if tree.is_some() {
             toggle = toggle.on_press(Message::Folder(FolderMessage::Toggle(path.to_owned())));
         }
+        let queue_action = if let Some(count) = count.filter(|count| *count > 0) {
+            let queue_state = QueueState::for_folder(queued, count);
+            let (message, action) = if queue_state == QueueState::Full {
+                (
+                    FolderMessage::Remove {
+                        folder: Some(path.to_owned()),
+                    },
+                    "Remove from queue",
+                )
+            } else {
+                (
+                    FolderMessage::Add {
+                        folder: Some(path.to_owned()),
+                        order: FolderOrder::InOrder,
+                    },
+                    if queue_state == QueueState::Partial {
+                        "Add remaining tracks"
+                    } else {
+                        "Add to queue"
+                    },
+                )
+            };
+            queue_dot(
+                queue_state,
+                format!("{queued} of {count} queued · {action}"),
+                message,
+                palette,
+                self.active_color,
+            )
+        } else {
+            Space::new().width(28).height(24).into()
+        };
         let row = row![
             toggle,
             text(status).size(12).color(palette.muted),
-            add_button(
-                "Add",
-                Some(path.to_owned()),
-                count.is_some_and(|n| n > 0),
-                palette
-            ),
+            queue_action,
             actions(menu.clone(), "Folder actions", palette),
         ]
         .spacing(6)
@@ -256,6 +328,7 @@ fn file_row<'a>(
     depth: usize,
     queued: bool,
     palette: AppPalette,
+    active_color: Color,
 ) -> Element<'a, Message> {
     let menu = MenuTarget::FolderFile(path.to_owned());
     let title = container(
@@ -266,15 +339,26 @@ fn file_row<'a>(
     )
     .width(Length::Fill)
     .padding(Padding::ZERO.left(22));
-    let action: Element<'_, Message> = if queued {
-        text("Queued").size(12).color(palette.muted).into()
+    let (queue_state, description, message) = if queued {
+        (
+            QueueState::Full,
+            "Queued · Remove from queue",
+            FolderMessage::RemoveFile(path.to_owned()),
+        )
     } else {
-        button(text("Add").size(12))
-            .padding([3, 8])
-            .style(theme::quiet_button(palette))
-            .on_press(Message::Folder(FolderMessage::AddFile(path.to_owned())))
-            .into()
+        (
+            QueueState::Empty,
+            "Not queued · Add to queue",
+            FolderMessage::AddFile(path.to_owned()),
+        )
     };
+    let action = queue_dot(
+        queue_state,
+        description.to_owned(),
+        message,
+        palette,
+        active_color,
+    );
     let row = row![
         mouse_area(title)
             .on_double_click(Message::Folder(FolderMessage::PlayFile(path.to_owned())))
@@ -317,26 +401,102 @@ fn actions(
     .into()
 }
 
-fn add_button(
+fn toolbar_button(
     label: &'static str,
-    folder: Option<PathBuf>,
+    message: FolderMessage,
     enabled: bool,
     palette: AppPalette,
 ) -> Element<'static, Message> {
     let color = if enabled { palette.text } else { palette.muted };
-    let action = button(text(label).size(12).color(color))
+    button(text(label).size(12).color(color))
         .padding([3, 8])
-        .style(theme::quiet_button(palette));
-    if enabled {
-        action
-            .on_press(Message::Folder(FolderMessage::Add {
-                folder,
-                order: FolderOrder::InOrder,
-            }))
-            .into()
-    } else {
-        action.into()
+        .style(theme::quiet_button(palette))
+        .on_press_maybe(enabled.then_some(Message::Folder(message)))
+        .into()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueState {
+    Empty,
+    Partial,
+    Full,
+}
+
+impl QueueState {
+    fn for_folder(queued: usize, total: usize) -> Self {
+        if queued == 0 {
+            Self::Empty
+        } else if queued >= total {
+            Self::Full
+        } else {
+            Self::Partial
+        }
     }
+}
+
+fn queue_color(palette: AppPalette) -> Color {
+    if palette.accent.relative_contrast(palette.surface) >= 3.0
+        && palette.accent.relative_contrast(palette.surface_alt) >= 3.0
+    {
+        palette.accent
+    } else {
+        palette.text
+    }
+}
+
+fn queue_dot(
+    state: QueueState,
+    description: String,
+    message: FolderMessage,
+    palette: AppPalette,
+    active_color: Color,
+) -> Element<'static, Message> {
+    let color = if state == QueueState::Empty {
+        palette.text
+    } else {
+        active_color
+    };
+    let fill_width = if state == QueueState::Full { 12 } else { 6 };
+    let radius = if state == QueueState::Partial {
+        Radius {
+            top_left: 6.0,
+            bottom_left: 6.0,
+            ..Radius::default()
+        }
+    } else {
+        6.0.into()
+    };
+    let fill =
+        container(Space::new().width(fill_width).height(12)).style(move |_| container::Style {
+            background: (state != QueueState::Empty).then_some(Background::Color(color)),
+            border: Border {
+                radius,
+                ..Border::default()
+            },
+            ..container::Style::default()
+        });
+    let outline = container(Space::new().width(12).height(12)).style(move |_| container::Style {
+        border: Border {
+            color,
+            width: 1.5,
+            radius: 6.0.into(),
+        },
+        ..container::Style::default()
+    });
+    let dot = stack![container(fill).width(12).height(12), outline]
+        .width(12)
+        .height(12);
+    tooltip(
+        button(container(dot).center_x(28).center_y(24))
+            .padding(0)
+            .style(theme::quiet_button(palette))
+            .on_press(Message::Folder(message)),
+        text(description).size(12),
+        tooltip::Position::Top,
+    )
+    .delay(Duration::from_millis(400))
+    .style(theme::surface_panel(palette))
+    .into()
 }
 
 pub(super) fn folder_menu(state: &State, path: Option<&Path>) -> Vec<(String, Message, bool)> {
@@ -424,4 +584,26 @@ pub(super) fn file_menu(state: &State, path: &Path) -> Vec<(String, Message, boo
     }
     entries.push(("Open file location".into(), Message::Reveal(path), false));
     entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::ThemeId;
+
+    #[test]
+    fn queue_dots_stay_visible_on_every_theme_and_hover_background() {
+        for theme in ThemeId::ALL {
+            let palette = theme.palette();
+            for color in [palette.text, queue_color(palette)] {
+                for background in [palette.surface, palette.surface_alt] {
+                    assert!(
+                        color.relative_contrast(background) >= 3.0,
+                        "{} queue indicator has insufficient contrast",
+                        theme.label()
+                    );
+                }
+            }
+        }
+    }
 }
