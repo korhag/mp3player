@@ -1133,21 +1133,19 @@ fn episode_row<'a>(
         feed_url: feed_url.to_string(),
         guid: episode.guid.clone(),
     });
-    let mut details = row![wrapped_title(&episode.title, 13.0, title_color)]
-        .spacing(6)
-        .align_y(iced::Alignment::Center)
-        .width(Length::Fill);
-    if let Some((note, note_color)) = episode_note(state, episode, current, phase, mark, palette) {
-        details = details.push(text(note).size(12).color(note_color));
+    let mut meta_parts = Vec::new();
+    if !published.is_empty() {
+        meta_parts.push(published);
     }
-    details = details.push(text(published).size(12).color(palette.muted).width(92));
-    details = details.push(
-        text(format_time(episode.duration()))
-            .size(12)
-            .color(palette.muted)
-            .width(52),
-    );
-    let row = row![
+    meta_parts.push(format_time(episode.duration()));
+    let mut meta = row![text(meta_parts.join(" · ")).size(12).color(palette.muted)]
+        .spacing(6)
+        .align_y(iced::Alignment::Center);
+    if let Some((note, note_color)) = episode_note(state, episode, current, phase, mark, palette) {
+        meta = meta.push(text("·").size(12).color(palette.muted));
+        meta = meta.push(text(note).size(12).color(note_color));
+    }
+    let top = row![
         button(icon(play_icon, palette.text, 13.0))
             .padding(2)
             .style(theme::quiet_button(palette))
@@ -1161,27 +1159,33 @@ fn episode_row<'a>(
                 .favorite_episode(feed_url, episode),
             palette,
         ),
-        mouse_area(details)
-            .on_press(Message::Podcast(PodcastMessage::SelectEpisode {
-                feed_url: feed_url.to_string(),
-                guid: episode.guid.clone(),
-            }))
-            .on_double_click(Message::Podcast(PodcastMessage::PlayEpisode {
-                feed_url: feed_url.to_string(),
-                guid: episode.guid.clone(),
-                from_start: false,
-            }))
-            .on_right_press(menu.clone())
-            .interaction(iced::mouse::Interaction::Pointer),
+        meta,
+        iced::widget::Space::new().width(Length::Fill),
         download_button(feed_url, episode, download, palette),
         button(text("⋯").size(14).color(palette.text))
             .padding([2, 5])
             .style(theme::quiet_button(palette))
-            .on_press(menu),
+            .on_press(menu.clone()),
     ]
     .spacing(2)
-    .align_y(iced::Alignment::Center);
-    container(row)
+    .align_y(iced::Alignment::Center)
+    .width(Length::Fill);
+    let body = column![top, wrapped_title(&episode.title, 13.0, title_color)]
+        .spacing(2)
+        .width(Length::Fill);
+    let area = mouse_area(body)
+        .on_press(Message::Podcast(PodcastMessage::SelectEpisode {
+            feed_url: feed_url.to_string(),
+            guid: episode.guid.clone(),
+        }))
+        .on_double_click(Message::Podcast(PodcastMessage::PlayEpisode {
+            feed_url: feed_url.to_string(),
+            guid: episode.guid.clone(),
+            from_start: false,
+        }))
+        .on_right_press(menu)
+        .interaction(iced::mouse::Interaction::Pointer);
+    container(area)
         .padding([1, 6])
         .width(Length::Fill)
         .style(theme::episode_row(palette, current, selected))

@@ -7,6 +7,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-07
+
+### Changed
+
+- Episode lists show the date, length, and progress on one line with the full episode name below it, so long names take fewer rows.
+
 ## [0.3.0] - 2026-11-30
 
 ### Added
