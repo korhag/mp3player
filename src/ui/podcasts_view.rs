@@ -939,17 +939,33 @@ fn detail_tab(
     selected_episodes_only: bool,
     palette: AppPalette,
 ) -> Element<'static, Message> {
-    let selected = episodes_only == selected_episodes_only;
+    tab_button(
+        label,
+        episodes_only == selected_episodes_only,
+        Message::Podcast(PodcastMessage::SetEpisodesOnly(episodes_only)),
+        palette,
+    )
+}
+
+// ------------------------------------------------------------
+// Function: tab_button
+// Purpose: A selected tab uses the accent fill. The same button
+//          switches the show summary and a stacked pane.
+// ------------------------------------------------------------
+pub(super) fn tab_button(
+    label: impl Into<String>,
+    selected: bool,
+    message: Message,
+    palette: AppPalette,
+) -> Element<'static, Message> {
     let color = if selected {
         palette.on_accent
     } else {
         palette.text
     };
-    let button = button(text(label).size(12).color(color))
+    let button = button(text(label.into()).size(12).color(color))
         .padding([4, 10])
-        .on_press(Message::Podcast(PodcastMessage::SetEpisodesOnly(
-            episodes_only,
-        )));
+        .on_press(message);
     if selected {
         button.style(theme::primary_button(palette)).into()
     } else {

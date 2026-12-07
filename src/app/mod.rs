@@ -93,6 +93,8 @@ pub enum Message {
     ThemeSelected(ThemeId),
     ExternalPaths(Vec<PathBuf>),
     FilesDropped(PathBuf),
+    #[cfg(windows)]
+    WindowOpened(window::Id),
     WindowClose,
     CursorMoved(Point),
     OpenMenu(MenuTarget),
@@ -354,6 +356,8 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
         Message::FilesDropped(path) => {
             state.import_music(vec![path], LoadMode::Append { interrupt: false })
         }
+        #[cfg(windows)]
+        Message::WindowOpened(id) => window::run(id, crate::system::apply_shell_icons).discard(),
         Message::WindowClose => {
             state.sync_listening_memory();
             state.flush_listening();

@@ -13,7 +13,7 @@ use iced::widget::pane_grid;
 use crate::library::Track;
 use crate::podcast::{
     self, DragGesture, DragItem, DropSlot, DropTarget, Episode, EpisodeKey, FavoriteItem,
-    GroupChange, KeyStatus, Show,
+    GroupChange, KeyStatus, PodcastPane, Show,
 };
 
 use super::Message;
@@ -71,6 +71,10 @@ pub enum PodcastMessage {
     },
     PaneDragged(pane_grid::DragEvent),
     PaneResized(pane_grid::ResizeEvent),
+    SelectPaneTab {
+        pane: pane_grid::Pane,
+        tab: PodcastPane,
+    },
     ResetLayout,
     EpisodeFilterChanged(String),
     SetEpisodesOnly(bool),
@@ -235,8 +239,15 @@ impl State {
             PodcastMessage::LoadOlder(feed_url) => self.load_older(feed_url),
             PodcastMessage::OlderLoaded { feed_url, result } => self.store_older(feed_url, result),
             PodcastMessage::PaneDragged(pane_grid::DragEvent::Dropped { pane, target }) => {
-                self.podcasts.panes.drop(pane, target);
+                podcast::layout::drop_pane(&mut self.podcasts.panes, pane, target);
                 let _ = podcast::save_panes(&self.podcasts.panes);
+                Task::none()
+            }
+            PodcastMessage::SelectPaneTab { pane, tab } => {
+                if let Some(tabs) = self.podcasts.panes.get_mut(pane) {
+                    tabs.select(tab);
+                    let _ = podcast::save_panes(&self.podcasts.panes);
+                }
                 Task::none()
             }
             PodcastMessage::PaneDragged(_) => Task::none(),

@@ -1,26 +1,27 @@
 // ------------------------------------------------------------
 // Module: podcast_panes
 // Purpose: Favorites, search, and episodes as panes the user
-//          can resize and drag by the title bar.
+//          can resize, drag by the title bar, and stack as tabs.
 // ------------------------------------------------------------
 
 use iced::widget::pane_grid::{Content, Controls, TitleBar};
-use iced::widget::{button, pane_grid, text};
+use iced::widget::{button, pane_grid, row, text};
 use iced::{Element, Length};
 
 use crate::app::{Message, PodcastMessage, State};
-use crate::podcast::PodcastPane;
+use crate::podcast::{PaneTabs, PodcastPane};
 use crate::theme::{self, AppPalette};
 use crate::ui::podcasts_view;
 
 // ------------------------------------------------------------
 // Function: view
 // Purpose: The podcast pane grid. Drag a title bar to dock a
-//          pane on another edge. Drag a split to resize.
+//          pane on another edge, or onto the middle of a pane
+//          to stack them as tabs. Drag a split to resize.
 // ------------------------------------------------------------
 pub fn view(state: &State, palette: AppPalette) -> Element<'_, Message> {
-    pane_grid(&state.podcasts.panes, |_pane, kind, _maximized| {
-        pane(state, *kind, palette)
+    pane_grid(&state.podcasts.panes, |pane, tabs, _maximized| {
+        pane_content(state, pane, tabs, palette)
     })
     .spacing(12)
     .width(Length::Fill)
@@ -32,16 +33,36 @@ pub fn view(state: &State, palette: AppPalette) -> Element<'_, Message> {
     .into()
 }
 
-fn pane<'a>(state: &'a State, kind: PodcastPane, palette: AppPalette) -> Content<'a, Message> {
-    let title = pane_title(state, kind);
-    let mut bar = TitleBar::new(
-        text(title)
+fn pane_content<'a>(
+    state: &'a State,
+    id: pane_grid::Pane,
+    tabs: &'a PaneTabs,
+    palette: AppPalette,
+) -> Content<'a, Message> {
+    let kind = tabs.active();
+    let title: Element<'_, Message> = if tabs.tabs().len() == 1 {
+        text(pane_title(state, kind))
             .size(14)
             .color(palette.text)
-            .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-    )
-    .padding([8, 12]);
-    if kind == PodcastPane::Favorites {
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+            .into()
+    } else {
+        let mut strip = row![].spacing(6).align_y(iced::Alignment::Center);
+        for tab in tabs.tabs() {
+            strip = strip.push(super::podcasts_view::tab_button(
+                pane_title(state, *tab),
+                *tab == kind,
+                Message::Podcast(PodcastMessage::SelectPaneTab {
+                    pane: id,
+                    tab: *tab,
+                }),
+                palette,
+            ));
+        }
+        strip.into()
+    };
+    let mut bar = TitleBar::new(title).padding([8, 12]);
+    if tabs.tabs().contains(&PodcastPane::Favorites) {
         bar = bar
             .controls(Controls::new(reset_button(palette)))
             .always_show_controls();

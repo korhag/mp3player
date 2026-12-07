@@ -8,7 +8,7 @@ mod download;
 mod feed;
 mod filter;
 mod groups;
-mod layout;
+pub(crate) mod layout;
 mod positions;
 mod search;
 mod signup;
@@ -34,7 +34,7 @@ pub use groups::{
     move_group, move_group_by, move_show, reconcile, remove_from_group, rename_group,
     toggle_collapsed, ungroup,
 };
-pub use layout::{PodcastPane, default_panes, load_panes, save_panes};
+pub use layout::{PaneTabs, PodcastPane, default_panes, load_panes, save_panes};
 pub use positions::{
     ListenState, Listening, listen_state, load_listening, mark_played, note_listen, resume_point,
     save_listening,
@@ -143,7 +143,7 @@ pub struct PodcastState {
     /// Download fraction, keyed by feed URL and episode guid.
     pub progress: HashMap<String, f32>,
     pub listening: Listening,
-    pub panes: pane_grid::State<PodcastPane>,
+    pub panes: pane_grid::State<PaneTabs>,
     pub artwork_pending: HashSet<String>,
     pub drag: Option<DragGesture>,
     pub drop_target: Option<DropTarget>,

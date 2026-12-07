@@ -7,6 +7,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-07
+
+### Added
+
+- Drop a podcast panel on the middle of another to combine them as tabs. Click a tab to switch, or drag a tab's title bar to an edge to split it back out.
+
 ## [0.3.1] - 2026-12-07
 
 ### Changed

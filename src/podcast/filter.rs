@@ -192,7 +192,10 @@ mod tests {
     fn punctuation_is_ignored_and_an_empty_filter_has_no_words() {
         assert!(query_words("").is_empty());
         assert!(query_words("   ").is_empty());
-        assert_eq!(query_words("Eric, C!"), vec!["eric".to_string(), "c".to_string()]);
+        assert_eq!(
+            query_words("Eric, C!"),
+            vec!["eric".to_string(), "c".to_string()]
+        );
         assert!(match_score(&query_words("eric,"), "Eric!").is_some());
     }
 }

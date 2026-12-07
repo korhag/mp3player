@@ -63,10 +63,8 @@ pub fn shortcuts_and_drops(
     _id: iced::window::Id,
 ) -> Option<Message> {
     match event {
-        Event::Window(window::Event::Opened { .. }) => {
-            crate::system::apply_shell_icons();
-            None
-        }
+        #[cfg(windows)]
+        Event::Window(window::Event::Opened { .. }) => Some(Message::WindowOpened(_id)),
         Event::Window(window::Event::FileDropped(path)) => Some(Message::FilesDropped(path)),
         Event::Window(window::Event::CloseRequested) => Some(Message::WindowClose),
         Event::Keyboard(keyboard::Event::KeyPressed {

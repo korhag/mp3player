@@ -7,7 +7,6 @@
 use std::io;
 use std::path::Path;
 use std::process::Command;
-use std::sync::OnceLock;
 
 // ------------------------------------------------------------
 // Function: reveal
@@ -113,38 +112,30 @@ fn opaque_bounds(image: &::image::RgbaImage) -> Option<(u32, u32, u32, u32)> {
 
 // ------------------------------------------------------------
 // Function: apply_shell_icons
-// Purpose: Puts the embedded icon on the Windows title bar and
-//          taskbar. The window class itself has no icon, and
-//          iced only tries the small one. Runs once.
+// Purpose: Sets the title-bar and taskbar icons on the thread
+//          that owns the window, so shutdown can proceed.
 // ------------------------------------------------------------
-pub fn apply_shell_icons() {
-    static APPLIED: OnceLock<()> = OnceLock::new();
-    APPLIED.get_or_init(|| {
-        #[cfg(windows)]
-        apply_windows_shell_icons();
-    });
-}
-
 #[cfg(windows)]
-fn apply_windows_shell_icons() {
+pub fn apply_shell_icons(window: &dyn iced::window::Window) {
+    use iced::window::raw_window_handle::RawWindowHandle;
+
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = handle.hwnd.get() as Hwnd;
     let module = unsafe { GetModuleHandleW(std::ptr::null()) };
     let small = load_or_create_icon(module, 32);
     let big = load_or_create_icon(module, 256);
-    if small.is_null() && big.is_null() {
-        return;
-    }
-    let mut windows = Vec::new();
+
     unsafe {
-        EnumWindows(enum_window, &mut windows as *mut Vec<Hwnd> as isize);
-    }
-    for hwnd in windows {
-        unsafe {
-            if !small.is_null() {
-                SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small as isize);
-            }
-            if !big.is_null() {
-                SendMessageW(hwnd, WM_SETICON, ICON_BIG, big as isize);
-            }
+        if !small.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small as isize);
+        }
+        if !big.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, big as isize);
         }
     }
 }
@@ -183,19 +174,6 @@ fn create_icon(size: i32, pixels: &[u8]) -> Hicon {
 }
 
 #[cfg(windows)]
-unsafe extern "system" fn enum_window(hwnd: Hwnd, param: isize) -> i32 {
-    let found = unsafe { &mut *(param as *mut Vec<Hwnd>) };
-    let mut process_id = 0u32;
-    unsafe {
-        GetWindowThreadProcessId(hwnd, &mut process_id);
-    }
-    if process_id == unsafe { GetCurrentProcessId() } {
-        found.push(hwnd);
-    }
-    1
-}
-
-#[cfg(windows)]
 type Hinstance = *mut core::ffi::c_void;
 #[cfg(windows)]
 type Hicon = *mut core::ffi::c_void;
@@ -215,7 +193,6 @@ const ICON_BIG: usize = 1;
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> Hinstance;
-    fn GetCurrentProcessId() -> u32;
 }
 
 #[cfg(windows)]
@@ -239,8 +216,6 @@ unsafe extern "system" {
         xor_bits: *const u8,
     ) -> Hicon;
     fn SendMessageW(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> isize;
-    fn EnumWindows(callback: unsafe extern "system" fn(Hwnd, isize) -> i32, param: isize) -> i32;
-    fn GetWindowThreadProcessId(hwnd: Hwnd, process_id: *mut u32) -> u32;
 }
 
 #[cfg(test)]
