@@ -238,6 +238,15 @@ pub fn quiet_button(palette: AppPalette) -> impl Fn(&Theme, button::Status) -> b
     }
 }
 
+pub fn secondary_button(palette: AppPalette) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let mut style = quiet_button(palette)(theme, status);
+        style.border.color = shift_toward(palette.surface, palette.text, 0.23);
+        style.border.width = 1.0;
+        style
+    }
+}
+
 // ------------------------------------------------------------
 // Function: danger_button
 // Purpose: Delete, colored only on hover.

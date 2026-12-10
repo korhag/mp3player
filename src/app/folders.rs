@@ -59,6 +59,10 @@ pub struct FolderBrowser {
 }
 
 impl FolderBrowser {
+    pub(super) fn editing_queue(&self) -> bool {
+        self.reading || !self.jobs.is_empty()
+    }
+
     pub(super) fn from_settings(settings: &Settings) -> Self {
         let mut browser = Self {
             show_browser: settings.browse_folders,
@@ -413,6 +417,8 @@ impl State {
         } else if !saved.0.is_empty() {
             self.folders.restoring_queue = Some(saved.clone());
             self.load_music_files(saved.0, LoadMode::Restore { index: saved.1 })
+        } else if self.updater.resume.is_some() {
+            self.finish_load(Vec::new(), LoadMode::Restore { index: None })
         } else {
             Task::none()
         };

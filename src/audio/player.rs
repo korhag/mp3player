@@ -165,10 +165,6 @@ impl AudioHandle {
         }
     }
 
-    pub fn play(&self, path: PathBuf, start_at: Duration) -> bool {
-        self.open_file(path, start_at, false)
-    }
-
     pub fn open_file(&self, path: PathBuf, start_at: Duration, paused: bool) -> bool {
         self.send_transport(
             Command::Play {

@@ -14,15 +14,25 @@ param(
     [switch]$Desktop,
     [switch]$NoPrompt,
     [switch]$FromApp,
+    [string]$StageUpdate,
     [switch]$Uninstall,
     [switch]$DeleteData
 )
 
-if ($FromApp) {
+if ($FromApp -or $StageUpdate) {
     $NoPrompt = $true
 }
 
 $ErrorActionPreference = "Stop"
+
+trap {
+    if ($StageUpdate) {
+        # A single, unwrapped diagnostic is readable by the running player.
+        [Console]::Error.WriteLine("Soundkeep update error: " + $_.Exception.Message)
+        exit 1
+    }
+    break
+}
 
 # Keep this list in sync with EXTENSIONS in src/config.rs.
 $AudioExtensions = @(
@@ -34,6 +44,14 @@ $Root = Split-Path -Parent $PSScriptRoot
 $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\Soundkeep"
 $ProgId = "Soundkeep.AudioFile"
 $AppName = "Soundkeep"
+
+if ($StageUpdate) {
+    $stage = Get-Item -LiteralPath $StageUpdate -ErrorAction Stop
+    if (-not $stage.PSIsContainer -or $stage.Parent.FullName -ne $InstallDir -or
+        $stage.Name -notlike '.soundkeep-update-*' -or ($stage.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Invalid Soundkeep update staging folder."
+    }
+}
 
 function Test-Interactive {
     return (-not $NoPrompt) -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected
@@ -111,6 +129,7 @@ Write-Host "Project: $Root"
 Refresh-CargoPath
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     Write-Host "Rust (cargo) was not found."
+    if ($StageUpdate) { throw "Install Rust and Cargo, then retry the update." }
     $installRust = $NoPrompt -or (Ask-Yes "Install Rust with winget now?")
     if (-not $NoPrompt -and -not $installRust) {
         throw "cargo is required. Install Rust from https://rustup.rs and run this script again."
@@ -222,7 +241,14 @@ $env:TMP = $tempBuild
 Write-Host "Building release binary..."
 Push-Location $Root
 try {
-    cargo build --release
+    # Cargo reports the actual binary path even when a target triple is configured.
+    $builtExe = $null
+    cargo build --release --locked --bin soundkeep --message-format=json-render-diagnostics | ForEach-Object {
+        $event = ConvertFrom-Json $_
+        if ($event.reason -eq 'compiler-artifact' -and $event.target.name -eq 'soundkeep' -and $event.executable) {
+            $builtExe = $event.executable
+        }
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build --release failed with exit code $LASTEXITCODE"
     }
@@ -231,9 +257,26 @@ finally {
     Pop-Location
 }
 
-$builtExe = Join-Path $targetDir "release\soundkeep.exe"
-if (-not (Test-Path $builtExe)) {
-    throw "Build finished but $builtExe is missing."
+if (-not $builtExe -or -not (Test-Path -LiteralPath $builtExe -PathType Leaf)) {
+    throw "The build finished without a Soundkeep executable."
+}
+
+if ($StageUpdate) {
+    $candidate = Join-Path $stage.FullName 'soundkeep.exe'
+    Copy-Item -LiteralPath $builtExe -Destination $candidate
+    Copy-Item -LiteralPath $PSCommandPath -Destination (Join-Path $stage.FullName 'install.ps1')
+    foreach ($entry in @(@('installed.sha256', (Join-Path $InstallDir 'soundkeep.exe')), @('candidate.sha256', $candidate))) {
+        $stream = [IO.File]::OpenRead($entry[1])
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $hash = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '')
+            [IO.File]::WriteAllText((Join-Path $stage.FullName $entry[0]), $hash)
+        } finally {
+            $stream.Dispose()
+            $sha.Dispose()
+        }
+    }
+    return
 }
 
 $version = "0.1.0"
@@ -246,24 +289,27 @@ New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 $exe = Join-Path $InstallDir "soundkeep.exe"
 $icon = Join-Path $InstallDir "soundkeep.ico"
 
-# A running player locks soundkeep.exe, so Copy-Item cannot replace it.
+# Let the player save playback and settings before replacing its executable.
 $running = @(Get-Process -Name "soundkeep" -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe })
-if ($running.Count -gt 0) {
-    Write-Host "Closing Soundkeep so the new version can replace it..."
-    $running | Stop-Process -Force -ErrorAction SilentlyContinue
-    $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+foreach ($player in $running) {
+    if (-not $player.HasExited) {
+        $null = $player.CloseMainWindow()
+        if (-not $player.WaitForExit(10000)) {
+            throw "Close the running Soundkeep window and run the installer again."
+        }
+    }
 }
 
-for ($attempt = 1; $attempt -le 15; $attempt++) {
-    try {
-        Copy-Item $builtExe $exe -Force -ErrorAction Stop
-        break
-    } catch [System.IO.IOException] {
-        if ($attempt -eq 15) {
-            throw "Could not replace $exe because it is still in use. Close Soundkeep and run this script again."
-        }
-        Start-Sleep -Milliseconds 400
+$stagedExe = Join-Path $InstallDir ('.soundkeep-install-' + [guid]::NewGuid() + '.exe')
+try {
+    Copy-Item -LiteralPath $builtExe -Destination $stagedExe
+    if ([IO.File]::Exists($exe)) {
+        [IO.File]::Replace($stagedExe, $exe, [NullString]::Value)
+    } else {
+        [IO.File]::Move($stagedExe, $exe)
     }
+} finally {
+    if ([IO.File]::Exists($stagedExe)) { [IO.File]::Delete($stagedExe) }
 }
 Copy-Item (Join-Path $Root "assets\icon.ico") $icon -Force
 Copy-Item -LiteralPath $PSCommandPath -Destination (Join-Path $InstallDir "install.ps1") -Force

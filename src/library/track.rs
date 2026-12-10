@@ -20,13 +20,14 @@ const MAX_COVER_BYTES: usize = 1_500_000;
 // Struct: Track
 // Purpose: Path, display metadata, and optional embedded cover art.
 // ------------------------------------------------------------
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Track {
     pub path: PathBuf,
     pub title: String,
     pub artist: String,
     pub album: String,
     pub duration: Duration,
+    #[serde(skip)]
     pub cover: Option<Vec<u8>>,
     /// The file could not be opened. The row stays so it can be relocated.
     pub missing: bool,

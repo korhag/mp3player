@@ -9,6 +9,7 @@ mod playback;
 mod podcasts;
 mod saved;
 mod settings;
+mod updates;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -35,6 +36,7 @@ pub use podcasts::PodcastMessage;
 pub use saved::{ClipField, DeleteSaved, SavedMessage, SavedSection, TransferAction};
 pub(crate) use saved::{Dialog as SavedDialog, item_text as saved_item_text};
 pub use settings::{FavoritesTransferAction, SettingsTab};
+pub(crate) use updates::Updater;
 
 static STARTUP: OnceLock<Vec<PathBuf>> = OnceLock::new();
 
@@ -103,7 +105,10 @@ pub enum Message {
     PlayNext(usize),
     Reveal(PathBuf),
     LocateTrack(usize),
-    TrackLocated { index: usize, path: Option<PathBuf> },
+    TrackLocated {
+        index: usize,
+        path: Option<PathBuf>,
+    },
     SetTab(Tab),
     SetSettingsTab(SettingsTab),
     FavoritesTransfer(FavoritesTransferAction),
@@ -111,9 +116,14 @@ pub enum Message {
     FavoritesImportFinished(Result<Option<FavoritesTransfer>, String>),
     Podcast(PodcastMessage),
     Saved(SavedMessage),
-    UpdateFound(Option<crate::update::Offer>),
-    DismissUpdate,
+    OpenUpdates,
+    CloseUpdates,
+    CheckForUpdates,
+    PollForUpdates,
+    UpdateChecked(Result<Option<crate::update::Offer>, String>),
     InstallUpdate,
+    #[cfg(windows)]
+    UpdatePrepared(Result<crate::update_windows::PreparedUpdate, String>),
 }
 
 // ------------------------------------------------------------
@@ -159,10 +169,7 @@ pub struct State {
     /// A decoder length from that generation still belongs to the previous track.
     duration_generation: u64,
     end_armed: bool,
-    pub(crate) update_offer: Option<crate::update::Offer>,
-    /// Shown on the install card when the installer could not be started.
-    pub(crate) update_error: String,
-    dismissed_update_sha: String,
+    pub(crate) updater: Updater,
 }
 
 // ------------------------------------------------------------
@@ -207,6 +214,7 @@ fn boot() -> (State, Task<Message>) {
     let settings = Settings::load();
     let startup = STARTUP.get().cloned().unwrap_or_default();
     let mut state = State::from_settings(&settings);
+    state.load_update_session(startup.is_empty());
     let mut tasks = Vec::new();
     if let Some(url) = state
         .podcasts
@@ -224,15 +232,7 @@ fn boot() -> (State, Task<Message>) {
     {
         tasks.push(Task::done(Message::Podcast(PodcastMessage::CheckKey)));
     }
-    let dismissed = settings.dismissed_update_sha.clone();
-    tasks.push(Task::perform(
-        async move {
-            tokio::task::spawn_blocking(move || crate::update::look_for_update(&dismissed))
-                .await
-                .unwrap_or(None)
-        },
-        Message::UpdateFound,
-    ));
+    tasks.push(state.check_for_updates(false));
     let task = if tasks.is_empty() {
         Task::none()
     } else {
@@ -357,7 +357,10 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             state.import_music(vec![path], LoadMode::Append { interrupt: false })
         }
         #[cfg(windows)]
-        Message::WindowOpened(id) => window::run(id, crate::system::apply_shell_icons).discard(),
+        Message::WindowOpened(id) => {
+            crate::acknowledge_update();
+            window::run(id, crate::system::apply_shell_icons).discard()
+        }
         Message::WindowClose => {
             state.sync_listening_memory();
             state.flush_listening();
@@ -379,7 +382,8 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::Escape => {
-            if state.dismiss_update() {
+            if state.updater.dialog_open {
+                state.updater.dialog_open = false;
                 return Task::none();
             }
             if state.saved.dialog.take().is_some() {
@@ -432,27 +436,30 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
         }
         Message::Podcast(message) => state.podcast(message),
         Message::Saved(message) => state.handle_saved(message),
-        Message::UpdateFound(offer) => {
-            state.update_offer = offer;
+        Message::OpenUpdates => {
+            state.updater.dialog_open = true;
             Task::none()
         }
-        Message::DismissUpdate => {
-            state.dismiss_update();
+        Message::CloseUpdates => {
+            state.updater.dialog_open = false;
             Task::none()
         }
-        Message::InstallUpdate => match crate::update::launch_installer() {
-            Ok(()) => iced::exit(),
-            Err(error) => {
-                state.update_error = format!("Could not start the installer: {error}");
-                Task::none()
-            }
-        },
+        Message::CheckForUpdates => state.check_for_updates(true),
+        Message::PollForUpdates => state.check_for_updates(false),
+        Message::UpdateChecked(result) => {
+            state.updater.finish_check(result);
+            Task::none()
+        }
+        Message::InstallUpdate => state.install_update(),
+        #[cfg(windows)]
+        Message::UpdatePrepared(result) => state.finish_update_build(result),
     }
 }
 
 fn subscription(_state: &State) -> Subscription<Message> {
     Subscription::batch([
         iced::time::every(config::TICK).map(|_| Message::Tick),
+        iced::time::every(Duration::from_secs(30)).map(|_| Message::PollForUpdates),
         iced::event::listen_with(crate::tasks::shortcuts_and_drops),
         crate::tasks::ipc_subscription(),
     ])
@@ -517,28 +524,11 @@ impl State {
             seen_generation: 0,
             duration_generation: 0,
             end_armed: false,
-            update_offer: None,
-            update_error: String::new(),
-            dismissed_update_sha: settings.dismissed_update_sha.clone(),
+            updater: Updater::default(),
         }
     }
 
-    // --------------------------------------------------------
-    // Function: dismiss_update
-    // Purpose: Remembers this checkout commit so the same pull
-    //          does not ask again. A later commit still asks.
-    // --------------------------------------------------------
-    fn dismiss_update(&mut self) -> bool {
-        let Some(offer) = self.update_offer.take() else {
-            return false;
-        };
-        self.update_error.clear();
-        self.dismissed_update_sha = offer.source_sha;
-        self.persist();
-        true
-    }
-
-    pub(crate) fn persist(&self) {
+    fn write_session(&self) -> std::io::Result<()> {
         let (queue, queue_index) = self
             .folders
             .restoring_queue
@@ -564,11 +554,15 @@ impl State {
             skip_forward_secs: self.skip_forward_secs,
             tab: self.tab,
             selected_show: self.saved_show.clone(),
-            dismissed_update_sha: self.dismissed_update_sha.clone(),
         };
-        let _ = settings.save();
-        let _ = crate::podcast::save_listening(&self.podcasts.listening);
-        let _ = crate::podcast::save_panes(&self.podcasts.panes);
+        settings
+            .save()
+            .and(crate::podcast::save_listening(&self.podcasts.listening))
+            .and(crate::podcast::save_panes(&self.podcasts.panes))
+    }
+
+    pub(crate) fn persist(&self) {
+        let _ = self.write_session();
     }
 }
 

@@ -3,27 +3,42 @@
 // Purpose: Status line, application version, and theme picker.
 // ------------------------------------------------------------
 
-use iced::widget::{pick_list, row, text};
+use iced::widget::{button, pick_list, row, text, tooltip};
 use iced::{Element, Length};
 
-use crate::app::Message;
+use crate::app::{Message, State};
 use crate::config;
-use crate::theme::{AppPalette, ThemeId};
+use crate::theme::{self, AppPalette, ThemeId};
 
 // ------------------------------------------------------------
 // Function: view
 // Purpose: Footer under the transport bar.
 // ------------------------------------------------------------
-pub fn view<'a>(status: &'a str, theme_id: ThemeId, palette: AppPalette) -> Element<'a, Message> {
+pub fn view(state: &State, palette: AppPalette) -> Element<'_, Message> {
+    let version = format!("v{}", config::VERSION);
+    let (label, color) = if state.updater.preparing {
+        (format!("{version} · Preparing update…"), palette.accent)
+    } else if state.updater.offer.is_some() {
+        (format!("{version} · Update available"), palette.accent)
+    } else {
+        (version, palette.muted)
+    };
+    let version_control = button(text(label).size(12).color(color))
+        .padding([4, 8])
+        .style(theme::quiet_button(palette))
+        .on_press(Message::OpenUpdates);
     row![
-        text(status)
+        text(&state.status)
             .size(12)
             .color(palette.muted)
             .width(Length::Fill),
-        text(format!("v{}", config::VERSION))
-            .size(12)
-            .color(palette.muted),
-        pick_list(ThemeId::ALL, Some(theme_id), Message::ThemeSelected).width(180),
+        tooltip(
+            version_control,
+            text("Soundkeep updates").size(12),
+            tooltip::Position::Top
+        )
+        .style(theme::surface_panel(palette)),
+        pick_list(ThemeId::ALL, Some(state.theme_id), Message::ThemeSelected).width(180),
     ]
     .spacing(12)
     .align_y(iced::Alignment::Center)

@@ -97,7 +97,7 @@ impl State {
 
     pub(crate) fn skip_previous(&mut self) -> Task<Message> {
         if self.saved.playback.is_some() {
-            self.start_clip_file();
+            self.start_clip_file(Duration::ZERO, false);
             return Task::none();
         }
         match self.queue.go_previous(self.position) {
@@ -123,7 +123,7 @@ impl State {
     }
 
     pub(crate) fn start_current(&mut self) -> Task<Message> {
-        self.begin_playback(true, false)
+        self.begin_playback(None, false)
     }
 
     // --------------------------------------------------------
@@ -133,10 +133,14 @@ impl State {
     //          not applied on top of an intentional restart.
     // --------------------------------------------------------
     pub(crate) fn start_from_beginning(&mut self) -> Task<Message> {
-        self.begin_playback(false, false)
+        self.begin_playback(Some(Duration::ZERO), false)
     }
 
-    fn begin_playback(&mut self, resume: bool, paused: bool) -> Task<Message> {
+    pub(crate) fn resume_queue_at(&mut self, position: Duration, paused: bool) -> Task<Message> {
+        self.begin_playback(Some(position), paused)
+    }
+
+    fn begin_playback(&mut self, position: Option<Duration>, paused: bool) -> Task<Message> {
         self.saved.playback = None;
         self.status.clear();
         if let Some(track) = self.queue.current_mut()
@@ -159,7 +163,9 @@ impl State {
             self.sync_listening_memory();
             self.flush_listening();
         }
-        if !resume && let Some(url) = &next_url {
+        if position == Some(Duration::ZERO)
+            && let Some(url) = &next_url
+        {
             self.podcasts.listening.positions.remove(url);
         }
         let Some(track) = self.queue.current() else {
@@ -172,11 +178,13 @@ impl State {
         let stream_url = track.stream_url.clone();
         let duration = track.duration;
         let local = track.plays_from_file();
-        let start_at = stream_url
-            .as_ref()
-            .and_then(|url| self.podcasts.listening.positions.get(url).copied())
-            .and_then(|secs| crate::podcast::resume_point(secs, duration))
-            .unwrap_or(Duration::ZERO);
+        let start_at = position.unwrap_or_else(|| {
+            stream_url
+                .as_ref()
+                .and_then(|url| self.podcasts.listening.positions.get(url).copied())
+                .and_then(|secs| crate::podcast::resume_point(secs, duration))
+                .unwrap_or(Duration::ZERO)
+        });
         self.cover = cover.map(image::Handle::from_bytes);
         self.position = start_at;
         self.seek_drag = None;
@@ -336,7 +344,7 @@ impl State {
                 if self.queue.is_empty() || phase == Phase::Stopped {
                     self.stop_playback();
                 } else {
-                    let task = self.begin_playback(true, phase == Phase::Paused);
+                    let task = self.begin_playback(None, phase == Phase::Paused);
                     if self.queue.current().is_some_and(|track| !track.missing) {
                         self.status = message;
                     }
@@ -433,6 +441,11 @@ impl State {
     }
 
     pub(crate) fn finish_load(&mut self, tracks: Vec<Track>, mode: LoadMode) -> Task<Message> {
+        if matches!(mode, LoadMode::Restore { .. })
+            && let Some(session) = self.updater.resume.take()
+        {
+            return self.restore_after_update(session, tracks);
+        }
         if tracks.is_empty() {
             self.status = "No supported audio files found.".to_string();
             return Task::none();
@@ -541,6 +554,31 @@ fn track_count(count: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_uses_the_checkpoint_even_near_the_end_of_an_episode() {
+        config::with_test_data(|_| {
+            let mut state = State::from_settings(&crate::settings::Settings::default());
+            crate::audio::AudioHandle::with_stalled_worker(Default::default(), |audio| {
+                state.audio = audio;
+                let duration = Duration::from_secs(100);
+                let url = "https://example.org/episode.mp3";
+                state
+                    .queue
+                    .push_many(vec![Track::from_stream("Episode", "Show", url, duration)]);
+                state.podcasts.listening.positions.insert(url.into(), 30.0);
+                let _ = state.start_current();
+                assert_eq!(state.position, Duration::from_secs(30));
+                let position = Duration::from_millis(99_250);
+                let _ = state.resume_queue_at(position, true);
+                assert_eq!(state.position, position);
+                assert_eq!(state.queue_phase(), Phase::Paused);
+                let _ = state.start_from_beginning();
+                assert_eq!(state.position, Duration::ZERO);
+                assert_eq!(state.queue_phase(), Phase::Playing);
+            });
+        });
+    }
 
     #[test]
     fn mixed_import_keeps_explicit_rows_and_plays_the_requested_occurrence() {

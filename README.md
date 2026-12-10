@@ -55,4 +55,8 @@ Open **Soundkeep** from `~/Applications` in Finder or search for it with Spotlig
 
 ## Updating
 
-After updating this project folder, run the installer again. Soundkeep can also offer to install a newer version found in the project folder when it starts.
+Soundkeep checks the project folder it was built from at startup and every 30 seconds. A newer version or changed source files at the same version will show **Update available** beside the version in the footer. Click the version to see release notes or choose **Check now**.
+
+Choose **Update and restart** to install. On Windows you can keep using the player while it builds. Soundkeep saves the queue and playback position before restarting. Your existing Start menu and taskbar shortcuts continue to open the installed copy.
+
+To upgrade an installation older than 0.5.0, run the installer once from this project folder. If you move the project, run the installer from its new location to reconnect future updates.

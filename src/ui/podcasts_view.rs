@@ -5,12 +5,16 @@
 // ------------------------------------------------------------
 
 use iced::advanced::renderer::{self, Renderer as _};
+use iced::advanced::text::{Paragraph, Renderer as TextRenderer};
 use iced::advanced::widget::tree;
 use iced::advanced::widget::{Tree, Widget};
 use iced::advanced::{Clipboard, Layout, Shell, layout, mouse};
 use iced::widget::text::Wrapping;
-use iced::widget::{button, column, container, mouse_area, row, text, text_input};
-use iced::{Element, Event, Length, Point, Rectangle, Size, Vector};
+use iced::widget::{
+    button, column, container, mouse_area, responsive, row, rule, scrollable, text, text_input,
+    tooltip,
+};
+use iced::{Element, Event, Font, Length, Pixels, Point, Rectangle, Size, Vector};
 
 use crate::app::{MenuTarget, Message, PodcastMessage, SavedMessage, SettingsTab, State};
 use crate::audio::Phase;
@@ -124,7 +128,22 @@ pub(super) fn detail_pane(state: &State, palette: AppPalette) -> Element<'_, Mes
         .height(Length::Fill)
         .width(Length::Fill);
     if !state.podcasts.episodes_only {
-        body = body.push(show_summary(state, show, palette));
+        body = body
+            .push(show_summary(state, show, palette))
+            .push(rule::horizontal(1).style(move |theme| rule::Style {
+                color: palette.surface_alt,
+                ..rule::default(theme)
+            }));
+        let hint = if !state.podcasts.is_favorite(&show.feed_url) {
+            Some("Favorite this show to download episodes and load older ones.")
+        } else if !state.podcasts.older_loaded.contains(&show.feed_url) {
+            Some("The RSS feed lists only its latest episodes.")
+        } else {
+            None
+        };
+        if let Some(hint) = hint {
+            body = body.push(text(hint).size(12).color(palette.muted));
+        }
     }
     body = body.push(episode_tools(state, show, palette));
     let episode_area = column![
@@ -921,12 +940,18 @@ fn detail_switch(
     row![
         detail_tab("Show", false, episodes_only, palette),
         detail_tab("Episodes", true, episodes_only, palette),
-        button(icon(&icons::REFRESH, palette.text, 14.0))
-            .padding(4)
-            .style(theme::quiet_button(palette))
-            .on_press(Message::Podcast(PodcastMessage::RefreshShow(
-                show.feed_url.clone()
-            ))),
+        iced::widget::space::horizontal(),
+        tooltip(
+            button(icon(&icons::REFRESH, palette.text, 14.0))
+                .padding(5)
+                .style(theme::quiet_button(palette))
+                .on_press(Message::Podcast(PodcastMessage::RefreshShow(
+                    show.feed_url.clone()
+                ))),
+            text("Refresh show").size(12),
+            tooltip::Position::Left,
+        )
+        .style(theme::surface_panel(palette)),
     ]
     .spacing(6)
     .align_y(iced::Alignment::Center)
@@ -974,49 +999,103 @@ pub(super) fn tab_button(
 }
 
 fn show_summary<'a>(state: &'a State, show: &'a Show, palette: AppPalette) -> Element<'a, Message> {
+    const SCROLLBAR_GUTTER: f32 = 12.0;
+    let description = show.description.trim();
+    let expanded = state.podcasts.description_expanded;
+    responsive(move |size| {
+        let width = (size.width - SCROLLBAR_GUTTER).max(0.0);
+        let overflow = !description.is_empty() && description_overflows(description, width);
+        let mut details = column![show_heading(state, show, palette)].spacing(8);
+        if !description.is_empty() {
+            let paragraph = text(description)
+                .size(DESCRIPTION_SIZE)
+                .line_height(Pixels(DESCRIPTION_LINE_HEIGHT))
+                .wrapping(Wrapping::WordOrGlyph)
+                .width(Length::Fill)
+                .color(palette.text);
+            let mut excerpt = container(paragraph);
+            if !expanded && overflow {
+                excerpt = excerpt.max_height(PREVIEW_HEIGHT).clip(true);
+            }
+            details = details.push(excerpt);
+        }
+        // Scroll long summaries while keeping the toggle and the episode list in reach.
+        let details =
+            scrollable(container(details).padding(iced::Padding::ZERO.right(SCROLLBAR_GUTTER)))
+                .width(Length::Fill);
+        let mut summary = column![container(details).max_height(size.height * 0.58)].spacing(2);
+        if overflow {
+            summary = summary.push(
+                button(
+                    text(if expanded { "Show less" } else { "Show more" })
+                        .size(12)
+                        .color(palette.accent),
+                )
+                .padding([3, 0])
+                .style(theme::quiet_button(palette))
+                .on_press(Message::Podcast(PodcastMessage::ToggleDescription)),
+            );
+        }
+        summary.into()
+    })
+    .height(Length::Shrink)
+    .into()
+}
+
+const DESCRIPTION_SIZE: f32 = 13.0;
+const DESCRIPTION_LINE_HEIGHT: f32 = 18.0;
+const PREVIEW_HEIGHT: f32 = 3.0 * DESCRIPTION_LINE_HEIGHT;
+
+fn description_overflows(description: &str, width: f32) -> bool {
+    type ShowParagraph = <iced::Renderer as TextRenderer>::Paragraph;
+    // Measuring one extra line is enough to tell whether the preview is complete.
+    let paragraph = ShowParagraph::with_text(iced::advanced::Text {
+        content: description,
+        bounds: Size::new(width, PREVIEW_HEIGHT + DESCRIPTION_LINE_HEIGHT),
+        size: Pixels(DESCRIPTION_SIZE),
+        line_height: Pixels(DESCRIPTION_LINE_HEIGHT).into(),
+        font: Font::DEFAULT,
+        align_x: Default::default(),
+        align_y: iced::alignment::Vertical::Top,
+        shaping: Default::default(),
+        wrapping: Wrapping::WordOrGlyph,
+    });
+    paragraph.min_height() > PREVIEW_HEIGHT
+}
+
+fn show_heading<'a>(state: &'a State, show: &'a Show, palette: AppPalette) -> Element<'a, Message> {
     let favorite = state.podcasts.is_favorite(&show.feed_url);
-    let art = artwork(state, show, palette);
-    let mut heading = column![
-        text(&show.title)
-            .size(18)
-            .color(palette.text)
-            .wrapping(Wrapping::WordOrGlyph),
-        text(episode_subtitle(show)).size(12).color(palette.muted),
-    ]
-    .spacing(2)
-    .width(Length::Fill);
-    if !show.description.is_empty() {
-        heading = heading.push(
-            text(brief(&show.description))
-                .size(12)
-                .color(palette.muted)
-                .wrapping(Wrapping::WordOrGlyph),
-        );
-    }
-    heading = heading.push(favorite_button(show, favorite, palette));
-    heading = heading.push(
-        button(text("Add to list…").size(12).color(palette.text))
-            .padding([4, 8])
-            .style(theme::quiet_button(palette))
+    let actions = row![
+        favorite_button(show, favorite, palette),
+        button(text("Add to list…").size(12))
+            .padding([4, 9])
+            .style(theme::secondary_button(palette))
             .on_press(Message::Saved(SavedMessage::AddToList(vec![Item::Show(
                 show.feed_url.clone(),
             )]))),
-    );
-    if !favorite {
-        heading = heading.push(
-            text("Favorite this show to download episodes and load older ones.")
-                .size(12)
-                .color(palette.muted),
-        );
-    } else if !state.podcasts.older_loaded.contains(&show.feed_url) {
-        heading = heading.push(
-            text("The RSS feed lists only its latest episodes.")
-                .size(12)
-                .color(palette.muted),
-        );
-    }
-    row![art, heading]
-        .spacing(10)
+    ]
+    .spacing(6)
+    .wrap()
+    .vertical_spacing(4);
+    let heading = column![
+        text(&show.title)
+            .size(19)
+            .font(Font {
+                weight: iced::font::Weight::Semibold,
+                ..Font::DEFAULT
+            })
+            .color(palette.text)
+            .wrapping(Wrapping::WordOrGlyph),
+        text(episode_subtitle(show))
+            .size(12)
+            .color(palette.muted)
+            .wrapping(Wrapping::WordOrGlyph),
+        actions,
+    ]
+    .spacing(4)
+    .width(Length::Fill);
+    row![artwork(state, show, palette), heading]
+        .spacing(12)
         .align_y(iced::Alignment::Start)
         .into()
 }
@@ -1053,14 +1132,21 @@ fn episode_tools<'a>(
 fn favorite_button(show: &Show, favorite: bool, palette: AppPalette) -> Element<'_, Message> {
     let message = Message::Podcast(PodcastMessage::ToggleFavorite(show.feed_url.clone()));
     if favorite {
-        button(text("Remove from favorites").size(12).color(palette.danger))
-            .padding([4, 8])
-            .style(theme::danger_button(palette))
-            .on_press(message)
-            .into()
+        button(
+            row![
+                icon(&icons::STAR_FILLED, palette.accent, 13.0),
+                text("Remove from favorites").size(12),
+            ]
+            .spacing(5)
+            .align_y(iced::Alignment::Center),
+        )
+        .padding([4, 9])
+        .style(theme::secondary_button(palette))
+        .on_press(message)
+        .into()
     } else {
         button(text("Add to favorites").size(12).color(palette.on_accent))
-            .padding([4, 8])
+            .padding([4, 9])
             .style(theme::primary_button(palette))
             .on_press(message)
             .into()
@@ -1068,20 +1154,27 @@ fn favorite_button(show: &Show, favorite: bool, palette: AppPalette) -> Element<
 }
 
 fn artwork<'a>(state: &'a State, show: &'a Show, palette: AppPalette) -> Element<'a, Message> {
+    const SIZE: u32 = 64;
     let handle = show
         .image_url
         .as_ref()
         .and_then(|url| state.artwork.get(url));
     if let Some(handle) = handle {
         iced::widget::image(handle.clone())
-            .width(52)
-            .height(52)
+            .width(SIZE)
+            .height(SIZE)
+            .border_radius(6)
             .content_fit(iced::ContentFit::Cover)
             .into()
     } else {
-        container(icon(&icons::NOTE, palette.muted, 22.0))
-            .width(52)
-            .height(52)
+        container(icon(&icons::NOTE, palette.muted, 24.0))
+            .width(SIZE)
+            .height(SIZE)
+            .style(move |_| container::Style {
+                background: Some(palette.surface_alt.into()),
+                border: iced::border::rounded(6),
+                ..Default::default()
+            })
             .align_x(iced::Alignment::Center)
             .align_y(iced::Alignment::Center)
             .into()
@@ -1318,16 +1411,6 @@ fn wrapped_title(label: &str, size: f32, color: iced::Color) -> Element<'_, Mess
         .wrapping(Wrapping::WordOrGlyph)
         .width(Length::Fill)
         .into()
-}
-
-fn brief(value: &str) -> String {
-    let mut chars = value.chars();
-    let short: String = chars.by_ref().take(280).collect();
-    if chars.next().is_some() {
-        format!("{short}…")
-    } else {
-        short
-    }
 }
 
 fn is_current_episode(state: &State, episode: &Episode) -> bool {

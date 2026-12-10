@@ -20,15 +20,21 @@ mod tasks;
 mod theme;
 mod ui;
 mod update;
+#[cfg(windows)]
+mod update_windows;
 mod util;
 
 use std::path::PathBuf;
 
 fn main() -> iced::Result {
+    let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    if args.as_slice() == [std::path::Path::new("--print-build-fingerprint")] {
+        print_line(update::BUILD_FINGERPRINT);
+        return Ok(());
+    }
     // Move a library saved under the old MP3Player name before any
     // path is printed or settings are loaded.
     config::migrate_legacy_data();
-    let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     if args
         .iter()
         .any(|arg| arg == std::path::Path::new("--print-data-dir"))
@@ -36,6 +42,17 @@ fn main() -> iced::Result {
         print_line(&config::data_dir().display().to_string());
         return Ok(());
     }
+    #[cfg(windows)]
+    let args = match args.as_slice() {
+        [flag, ack] if flag == std::path::Path::new("--update-ready") => {
+            if !valid_update_receipt(ack) {
+                return Ok(());
+            }
+            let _ = UPDATE_RECEIPT.set(ack.clone());
+            Vec::new()
+        }
+        _ => args,
+    };
     // Keep directory selections intact across the single-instance handoff.
     let paths: Vec<_> = args
         .into_iter()
@@ -46,6 +63,39 @@ fn main() -> iced::Result {
         return Ok(());
     }
     app::launch(paths)
+}
+
+#[cfg(windows)]
+static UPDATE_RECEIPT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+fn valid_update_receipt(path: &std::path::Path) -> bool {
+    let Some(stage) = path.parent().and_then(|dir| dir.canonicalize().ok()) else {
+        return false;
+    };
+    let Ok(exe) = std::env::current_exe().and_then(|exe| exe.canonicalize()) else {
+        return false;
+    };
+    path.file_name().is_some_and(|name| name == "ready.txt")
+        && stage
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(".soundkeep-update-"))
+        && stage.parent() == exe.parent()
+}
+
+#[cfg(windows)]
+fn acknowledge_update() {
+    use std::io::Write;
+    if let Some(path) = UPDATE_RECEIPT.get()
+        && let Some(stage) = path.parent()
+        && let Ok(mut receipt) = tempfile::NamedTempFile::new_in(stage)
+        && receipt
+            .write_all(update::BUILD_FINGERPRINT.as_bytes())
+            .is_ok()
+    {
+        let _ = receipt.persist_noclobber(path);
+    }
 }
 
 // ------------------------------------------------------------

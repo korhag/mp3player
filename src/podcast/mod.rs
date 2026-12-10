@@ -153,6 +153,7 @@ pub struct PodcastState {
     pub selected_episode: Option<(String, String)>,
     /// The detail pane can hide the show summary and keep the episode list.
     pub episodes_only: bool,
+    pub description_expanded: bool,
     /// Skip writing the playhead until the track changes. Set when the
     /// listener marks the current episode played or unplayed by hand.
     pub resume_skip_sync: bool,
@@ -199,6 +200,7 @@ impl PodcastState {
             group_rename_text: String::new(),
             selected_episode: None,
             episodes_only: false,
+            description_expanded: false,
             resume_skip_sync: false,
             startup_refresh_started: false,
         }

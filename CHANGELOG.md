@@ -7,6 +7,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-10
+
+### Added
+
+- Click the version in the footer to check the local project for updates or read release notes. On Windows, build an update while listening and restart into it using the same Start menu and taskbar shortcuts.
+
+### Changed
+
+- The podcast Show panel groups its actions beside the artwork. Long descriptions open with a three-line preview and a Show more button.
+
 ## [0.4.0] - 2026-12-07
 
 ### Added

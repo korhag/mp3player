@@ -78,6 +78,7 @@ pub enum PodcastMessage {
     ResetLayout,
     EpisodeFilterChanged(String),
     SetEpisodesOnly(bool),
+    ToggleDescription,
     SelectEpisode {
         feed_url: String,
         guid: String,
@@ -266,6 +267,10 @@ impl State {
                 self.podcasts.episode_filter = filter;
                 Task::none()
             }
+            PodcastMessage::ToggleDescription => {
+                self.podcasts.description_expanded = !self.podcasts.description_expanded;
+                Task::none()
+            }
             PodcastMessage::SetEpisodesOnly(episodes_only) => {
                 self.podcasts.episodes_only = episodes_only;
                 if episodes_only {
@@ -415,6 +420,7 @@ impl State {
         self.menu = None;
         if self.podcasts.selected.as_deref() != Some(feed_url.as_str()) {
             self.podcasts.selected = Some(feed_url.clone());
+            self.podcasts.description_expanded = false;
             self.podcasts.episode_filter.clear();
             self.podcasts.selected_episode = None;
         }
@@ -1086,4 +1092,13 @@ fn track_for(show: &Show, episode: &Episode) -> Track {
         &episode.audio_url,
         episode.duration(),
     )
+}
+
+#[cfg(test)]
+#[test]
+fn show_description_responds_to_pane_width_and_toggle_clicks() {
+    crate::config::with_test_data(|_| {
+        let mut state = State::from_settings(&crate::settings::Settings::default());
+        crate::ui::podcast_detail_qa(&mut state, super::update);
+    });
 }

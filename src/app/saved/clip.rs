@@ -37,9 +37,11 @@ pub(crate) struct Mark {
 }
 
 pub(crate) struct ClipPlayback {
+    pub(crate) id: Uuid,
     ticket: Uuid,
     pub track: Track,
     file: Option<Arc<TempPath>>,
+    start_paused: bool,
     awaiting_generation: Option<u64>,
     finished: bool,
 }
@@ -47,6 +49,14 @@ pub(crate) struct ClipPlayback {
 impl ClipPlayback {
     pub fn loading(&self) -> bool {
         self.file.is_none() || self.awaiting_generation.is_some()
+    }
+
+    pub(crate) fn paused_for_restart(&self, snapshot: &Snapshot) -> bool {
+        if self.file.is_none() {
+            self.start_paused
+        } else {
+            snapshot.transport_phase() == audio::Phase::Paused
+        }
     }
 
     pub fn playing(&self, snapshot: &Snapshot) -> bool {
@@ -192,6 +202,15 @@ impl State {
     }
 
     pub(super) fn play_clip(&mut self, id: Uuid) -> Task<Message> {
+        self.play_clip_at(id, Duration::ZERO, false)
+    }
+
+    pub(crate) fn play_clip_at(
+        &mut self,
+        id: Uuid,
+        position: Duration,
+        paused: bool,
+    ) -> Task<Message> {
         let Some(clip) = self.podcasts.collection.items.clip(id) else {
             return Task::none();
         };
@@ -205,10 +224,13 @@ impl State {
         track.stream_url = None;
         let ticket = Uuid::new_v4();
         self.stop_playback();
+        self.position = position.min(duration);
         self.saved.playback = Some(ClipPlayback {
+            id,
             ticket,
             track,
             file: None,
+            start_paused: paused,
             awaiting_generation: None,
             finished: false,
         });
@@ -241,7 +263,8 @@ impl State {
         match result {
             Ok(file) => {
                 playback.file = Some(file);
-                self.start_clip_file();
+                let paused = playback.start_paused;
+                self.start_clip_file(self.position, paused);
             }
             Err(error) => {
                 self.saved.playback = None;
@@ -250,17 +273,17 @@ impl State {
         }
     }
 
-    pub(crate) fn start_clip_file(&mut self) {
+    pub(crate) fn start_clip_file(&mut self, position: Duration, paused: bool) {
         let Some(playback) = &mut self.saved.playback else {
             return;
         };
         let Some(file) = &playback.file else { return };
         let generation = self.audio.snapshot().generation;
         let path: &std::path::Path = file.as_ref().as_ref();
-        if self.audio.play(PathBuf::from(path), Duration::ZERO) {
+        if self.audio.open_file(PathBuf::from(path), position, paused) {
             playback.awaiting_generation = Some(generation);
             playback.finished = false;
-            self.position = Duration::ZERO;
+            self.position = position;
             self.seek_drag = None;
             self.status = "Opening clip…".to_string();
         } else {
@@ -310,7 +333,7 @@ impl State {
             return;
         }
         if playback.finished {
-            self.start_clip_file();
+            self.start_clip_file(Duration::ZERO, false);
         } else if snapshot.paused {
             self.audio.resume();
         } else {
@@ -367,6 +390,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_restored_clip_opens_paused_at_its_playhead_then_restarts_from_zero() {
+        crate::config::with_test_data(|_| {
+            let mut state = State::from_settings(&crate::settings::Settings::default());
+            let id = Uuid::new_v4();
+            let key = EpisodeKey::new("https://example.org/feed", "episode");
+            state.podcasts.results.push(crate::podcast::Show {
+                feed_url: key.feed_url.clone(),
+                title: "Show".into(),
+                author: String::new(),
+                description: String::new(),
+                image_url: None,
+                episodes: vec![crate::podcast::Episode {
+                    guid: key.guid.clone(),
+                    title: "Episode".into(),
+                    audio_url: "https://example.org/episode.mp3".into(),
+                    duration_secs: 100,
+                    published_secs: None,
+                    local_path: None,
+                }],
+            });
+            state.podcasts.collection.items.clips.push(Clip {
+                id,
+                episode: key,
+                title: "Clip".into(),
+                range: ClipRange {
+                    start_ms: 20_000,
+                    end_ms: 25_000,
+                },
+                modified_ms: 0,
+            });
+            audio::AudioHandle::with_stalled_worker(Default::default(), |audio| {
+                state.audio = audio;
+                let position = Duration::from_millis(1750);
+                let _ = state.play_clip_at(id, position, true);
+                let playback = state.saved.playback.as_ref().unwrap();
+                assert_eq!(playback.id, id);
+                assert!(playback.paused_for_restart(&state.audio.snapshot()));
+                let ticket = playback.ticket;
+                let file = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+                state.finish_clip_preparation(ticket, Ok(Arc::new(file)));
+                assert_eq!(state.position, position);
+                assert_eq!(
+                    state.audio.snapshot().transport_phase(),
+                    audio::Phase::Paused
+                );
+                let _ = state.skip_previous();
+                assert_eq!(state.position, Duration::ZERO);
+                assert!(
+                    !state
+                        .saved
+                        .playback
+                        .as_ref()
+                        .unwrap()
+                        .paused_for_restart(&state.audio.snapshot())
+                );
+                assert_eq!(
+                    state.audio.snapshot().transport_phase(),
+                    audio::Phase::Playing
+                );
+            });
+        });
+    }
+
+    #[test]
     fn the_end_of_a_clip_does_not_advance_the_queue_or_record_a_resume_point() {
         crate::config::with_test_data(|_| {
             let mut state = State::from_settings(&crate::settings::Settings::default());
@@ -383,11 +470,13 @@ mod tests {
                 .positions
                 .insert(url.to_string(), 42.0);
             state.saved.playback = Some(ClipPlayback {
+                id: Uuid::new_v4(),
                 ticket: Uuid::new_v4(),
                 track: Track::from_stream("Clip", "Show", url, duration),
                 file: Some(Arc::new(
                     tempfile::NamedTempFile::new().unwrap().into_temp_path(),
                 )),
+                start_paused: false,
                 awaiting_generation: Some(1),
                 finished: false,
             });

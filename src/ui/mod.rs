@@ -15,6 +15,10 @@ pub(crate) use folders_view_tests::{folders_view_click, folders_view_qa};
 mod icons;
 mod now_playing;
 mod playlists_view;
+#[cfg(test)]
+mod podcast_detail_tests;
+#[cfg(test)]
+pub(crate) use podcast_detail_tests::podcast_detail_qa;
 mod podcast_panes;
 mod podcasts_view;
 mod pointer;
@@ -27,6 +31,10 @@ mod settings_view_tests;
 pub(crate) use settings_view_tests::settings_view_qa;
 mod tabs;
 mod update_prompt;
+#[cfg(test)]
+mod update_prompt_tests;
+#[cfg(test)]
+pub(crate) use update_prompt_tests::updates_view_qa;
 
 use iced::widget::scrollable::Scrollbar;
 use iced::widget::{column, container, scrollable, stack};
@@ -53,7 +61,7 @@ pub fn view(state: &State) -> Element<'_, Message> {
         tabs::view(state.tab, state.theme_id, palette),
         body,
         controls::view(state, palette),
-        footer::view(&state.status, state.theme_id, palette),
+        footer::view(state, palette),
     ]
     .spacing(12)
     .padding(16);
@@ -77,8 +85,8 @@ pub fn view(state: &State) -> Element<'_, Message> {
     if state.saved.dialog.is_some() {
         layers.push(saved_view::dialog(state, palette));
     }
-    if state.update_offer.is_some() {
-        layers.push(update_prompt::layer(state, palette));
+    if state.updater.dialog_open {
+        layers.push(update_prompt::layer(&state.updater, palette));
     }
     // The root stays a stack even when nothing floats over the page.
     // Swapping the page in as a plain container rebuilds every widget

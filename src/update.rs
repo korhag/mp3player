@@ -1,199 +1,109 @@
-// ------------------------------------------------------------
-// Module: update
-// Purpose: Notices when the project folder has a newer commit than
-//          the running program, and starts the installer that
-//          refreshes the menu and shortcuts.
-// ------------------------------------------------------------
+//! Detect changes to the workspace used to build the running player.
 
-use std::io;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+#[path = "build_identity.rs"]
+mod build_identity;
 
 use crate::config;
+use semver::Version;
+use std::fs;
+use std::path::Path;
+#[cfg(not(windows))]
+use std::{
+    io,
+    process::{Command, Stdio},
+};
 
-/// Commit baked in when this binary was compiled.
-pub const GIT_SHA: &str = env!("SOUNDKEEP_GIT_SHA");
+pub const BUILD_FINGERPRINT: &str = env!("SOUNDKEEP_BUILD_FINGERPRINT");
 
-/// Project folder this binary was compiled from.
-const SOURCE_ROOT: &str = env!("CARGO_MANIFEST_DIR");
+pub fn source_root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
 
-// ------------------------------------------------------------
-// Struct: Offer
-// Purpose: What the install prompt needs to name both copies.
-// ------------------------------------------------------------
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offer {
-    pub source_sha: String,
     pub source_version: String,
-    pub running_version: String,
+    pub source_fingerprint: String,
+    pub notes: String,
 }
 
-// ------------------------------------------------------------
-// Function: look_for_update
-// Purpose: Compares this binary with the local checkout. Nothing
-//          is fetched from the network.
-// ------------------------------------------------------------
-pub fn look_for_update(dismissed_sha: &str) -> Option<Offer> {
-    let root = Path::new(SOURCE_ROOT);
-    let ready = checkout_ready(root);
-    let source_sha = git_head(root).unwrap_or_default();
-    if !should_offer(GIT_SHA, &source_sha, dismissed_sha, ready) {
-        return None;
-    }
-    let source_version = std::fs::read_to_string(root.join("Cargo.toml"))
-        .ok()
-        .and_then(|text| cargo_package_version(&text))
-        .unwrap_or_default();
-    Some(Offer {
-        source_sha,
-        source_version,
-        running_version: config::VERSION.to_string(),
-    })
+pub fn check_workspace() -> Result<Option<Offer>, String> {
+    check_at(source_root(), config::VERSION, BUILD_FINGERPRINT)
 }
 
-// ------------------------------------------------------------
-// Function: should_offer
-// Purpose: True when the checkout commit differs from this binary
-//          and the person has not already dismissed that commit.
-// ------------------------------------------------------------
-pub fn should_offer(
-    running_sha: &str,
-    source_sha: &str,
-    dismissed_sha: &str,
-    checkout_ready: bool,
-) -> bool {
-    checkout_ready
-        && is_commit(running_sha)
-        && is_commit(source_sha)
-        && running_sha != source_sha
-        && dismissed_sha != source_sha
-}
-
-// ------------------------------------------------------------
-// Function: prompt_body
-// Purpose: The sentence shown on the install card.
-// ------------------------------------------------------------
-pub fn prompt_body(running_version: &str, source_version: &str) -> String {
-    let intro = if source_version.is_empty() || source_version == running_version {
-        format!("Your project folder has a newer Soundkeep than this copy ({running_version}).")
-    } else {
+fn check_at(
+    root: &Path,
+    running_version: &str,
+    running_fingerprint: &str,
+) -> Result<Option<Offer>, String> {
+    let manifest = fs::read_to_string(root.join("Cargo.toml")).map_err(|error| {
         format!(
-            "Soundkeep {source_version} is in your project folder. This copy is {running_version}."
+            "Could not read the Soundkeep workspace at {}: {error}",
+            root.display()
         )
-    };
-    format!(
-        "{intro} Install it? Soundkeep will close, rebuild, and open again. The application menu, taskbar, and shortcuts will use the new version. Building can take a few minutes."
-    )
-}
-
-// ------------------------------------------------------------
-// Function: cargo_package_version
-// Purpose: Reads the package version. Later version keys, such as
-//          dependency versions, are ignored.
-// ------------------------------------------------------------
-pub fn cargo_package_version(toml: &str) -> Option<String> {
-    let mut in_package = false;
-    for line in toml.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_package = line == "[package]";
-            continue;
-        }
-        if !in_package {
-            continue;
-        }
-        let Some(rest) = line.strip_prefix("version") else {
-            continue;
-        };
-        let rest = rest.trim_start();
-        let Some(rest) = rest.strip_prefix('=') else {
-            continue;
-        };
-        let value = rest.trim().trim_matches('"').trim();
-        if value.is_empty() {
-            return None;
-        }
-        return Some(value.to_string());
+    })?;
+    let parsed = manifest
+        .parse::<toml::Table>()
+        .map_err(|error| format!("Invalid Cargo.toml: {error}"))?;
+    let package = parsed
+        .get("package")
+        .and_then(toml::Value::as_table)
+        .filter(|package| package.get("name").and_then(toml::Value::as_str) == Some("soundkeep"))
+        .ok_or("The workspace Cargo.toml does not describe Soundkeep.")?;
+    let source_version = package
+        .get("version")
+        .and_then(toml::Value::as_str)
+        .ok_or("No Soundkeep version in the workspace Cargo.toml.")?;
+    let version = Version::parse(source_version)
+        .map_err(|error| format!("Invalid workspace version: {error}"))?;
+    let running = Version::parse(running_version)
+        .map_err(|error| format!("Invalid installed version: {error}"))?;
+    let precedence = version.cmp_precedence(&running);
+    if precedence.is_lt() {
+        return Ok(None);
     }
-    None
+    let source_fingerprint = build_identity::fingerprint(root, manifest.as_bytes())
+        .map_err(|error| format!("Could not check the workspace files: {error}"))?;
+    if precedence.is_eq() && source_fingerprint == running_fingerprint {
+        return Ok(None);
+    }
+    let changelog = fs::read_to_string(root.join("CHANGELOG.md")).unwrap_or_default();
+    let notes = if precedence.is_eq() {
+        release_notes(&changelog, "Unreleased")
+    } else {
+        release_notes(&changelog, source_version)
+    };
+    Ok(Some(Offer {
+        source_version: source_version.to_owned(),
+        source_fingerprint,
+        notes,
+    }))
 }
 
-// ------------------------------------------------------------
-// Function: launch_installer
-// Purpose: Opens a terminal running the upgrade installer, then
-//          the caller exits so this copy does not stay running.
-// ------------------------------------------------------------
+fn release_notes(changelog: &str, version: &str) -> String {
+    let heading = format!("## [{version}]");
+    let mut lines = changelog
+        .lines()
+        .skip_while(|line| !line.starts_with(&heading));
+    lines.next();
+    lines
+        .take_while(|line| !line.starts_with("## "))
+        .map(|line| match line.strip_prefix("- ") {
+            Some(bullet) => format!("• {bullet}"),
+            None => line.trim_start_matches("### ").to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_owned()
+}
+
+#[cfg(not(windows))]
 pub fn launch_installer() -> io::Result<()> {
-    let root = Path::new(SOURCE_ROOT);
-    let script = install_script(root);
+    let script = source_root().join("scripts/install.sh");
     if !script.is_file() {
         return Err(io::Error::other("installer script is missing"));
     }
-    #[cfg(windows)]
-    {
-        launch_windows(&script)
-    }
-    #[cfg(not(windows))]
-    {
-        launch_unix(&script)
-    }
-}
-
-// ------------------------------------------------------------
-// Function: checkout_ready
-// Purpose: The folder still looks like the Soundkeep project.
-// ------------------------------------------------------------
-fn checkout_ready(root: &Path) -> bool {
-    let git = root.join(".git");
-    (git.is_dir() || git.is_file()) && install_script(root).is_file()
-}
-
-fn install_script(root: &Path) -> PathBuf {
-    if cfg!(windows) {
-        root.join("scripts").join("install.ps1")
-    } else {
-        root.join("scripts").join("install.sh")
-    }
-}
-
-fn git_head(root: &Path) -> Option<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let sha = String::from_utf8(output.stdout).ok()?;
-    let sha = sha.trim().to_string();
-    if is_commit(&sha) { Some(sha) } else { None }
-}
-
-fn is_commit(sha: &str) -> bool {
-    let sha = sha.trim();
-    sha.len() >= 7 && sha.chars().all(|character| character.is_ascii_hexdigit())
-}
-
-#[cfg(windows)]
-fn launch_windows(script: &Path) -> io::Result<()> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-NoExit",
-            "-File",
-        ])
-        .arg(script)
-        .arg("-FromApp")
-        .creation_flags(CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP)
-        .spawn()?;
-    Ok(())
+    launch_unix(&script)
 }
 
 #[cfg(not(windows))]
@@ -288,47 +198,91 @@ fn spawn_logged(script: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    const OLD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const NEW: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    fn workspace(version: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for folder in ["src", "assets", "scripts", "packaging"] {
+            fs::create_dir(root.join(folder)).unwrap();
+        }
+        for (name, contents) in [
+            ("build.rs", "fn main() {}\n"),
+            ("Cargo.lock", "version = 4\n"),
+            ("src/main.rs", "fn main() {}\n"),
+            ("assets/icon.png", "binary\r\n"),
+            ("scripts/install.ps1", "# install\n"),
+            ("scripts/install.sh", "# install\n"),
+            (
+                "CHANGELOG.md",
+                "## [Unreleased]\nWorkspace edits\n## [1.0.10]\nPublished edits\n## [1.0.9]\nOlder changes",
+            ),
+        ] {
+            fs::write(root.join(name), contents).unwrap();
+        }
+        fs::write(
+            root.join("Cargo.toml"),
+            format!("[package]\nname = 'soundkeep'\nversion = '{version}' # package version\n"),
+        )
+        .unwrap();
+        dir
+    }
 
-    #[test]
-    fn offer_when_the_checkout_commit_differs() {
-        assert!(should_offer(OLD, NEW, "", true));
+    fn identity(root: &Path) -> String {
+        build_identity::fingerprint(root, &fs::read(root.join("Cargo.toml")).unwrap()).unwrap()
     }
 
     #[test]
-    fn skip_when_the_commit_matches_or_was_dismissed() {
-        assert!(!should_offer(OLD, OLD, "", true));
-        assert!(!should_offer(OLD, NEW, NEW, true));
-        assert!(!should_offer("unknown", NEW, "", true));
-        assert!(!should_offer(OLD, NEW, "", false));
-        assert!(!should_offer(OLD, "", "", true));
+    fn identity_tracks_build_inputs_independently_of_checkout_path_and_text_line_endings() {
+        let first = workspace("1.0.10");
+        let other = workspace("1.0.10");
+        let root = other.path();
+        let original = identity(first.path());
+        fs::write(root.join("src/main.rs"), "fn main() {}\r\n").unwrap();
+        fs::write(root.join("README.md"), "edited docs").unwrap();
+        assert_eq!(original, identity(root));
+        fs::write(root.join("src/new.rs"), "fn new() {}").unwrap();
+        assert_ne!(original, identity(root));
+        fs::remove_file(root.join("src/new.rs")).unwrap();
+        fs::write(root.join("assets/icon.png"), "binary\n").unwrap();
+        assert_ne!(original, identity(root));
     }
 
     #[test]
-    fn package_version_ignores_dependency_versions() {
-        let toml = r#"
-            [package]
-            name = "soundkeep"
-            version = "0.1.14"
-
-            [dependencies]
-            chrono = { version = "0.4.45" }
-        "#;
-        assert_eq!(cargo_package_version(toml).as_deref(), Some("0.1.14"));
+    fn checks_edited_sources_and_compares_release_precedence() {
+        let dir = workspace("1.0.10");
+        let root = dir.path();
+        let original = identity(root);
+        assert_eq!(check_at(root, "1.0.10", &original).unwrap(), None);
+        // Build metadata has no precedence under SemVer.
+        assert_eq!(check_at(root, "1.0.10+local", &original).unwrap(), None);
+        fs::write(root.join("src/main.rs"), "fn main() { added(); }\n").unwrap();
+        let changed = check_at(root, "1.0.10", &original).unwrap().unwrap();
+        assert_ne!(changed.source_fingerprint, original);
+        assert_eq!(changed.notes, "Workspace edits");
+        for installed in ["1.0.9", "1.0.10-rc.11"] {
+            let offer = check_at(root, installed, &original).unwrap().unwrap();
+            assert_eq!(offer.source_version, "1.0.10");
+            assert_eq!(offer.notes, "Published edits");
+        }
+        assert!(
+            check_at(root, "1.1.0-alpha.1", &original)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            check_at(
+                workspace("1.0.10-beta.2").path(),
+                "1.0.10-beta.11",
+                &original
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 
     #[test]
-    fn prompt_names_both_versions() {
-        let body = prompt_body("0.1.13", "0.1.14");
-        assert!(body.contains("Soundkeep 0.1.14 is in your project folder."));
-        assert!(body.contains("This copy is 0.1.13."));
-        assert!(body.contains("application menu, taskbar, and shortcuts"));
-    }
-
-    #[test]
-    fn prompt_when_the_version_number_did_not_change() {
-        let body = prompt_body("0.1.14", "0.1.14");
-        assert!(body.contains("newer Soundkeep than this copy (0.1.14)"));
+    fn unavailable_workspace_or_invalid_version_is_a_check_error() {
+        let dir = workspace("bad-version");
+        assert!(check_at(dir.path(), "1.0.10", "").is_err());
+        assert!(check_at(&dir.path().join("missing"), "1.0.10", "").is_err());
     }
 }
