@@ -16,6 +16,7 @@ use crate::theme::{self, AppPalette};
 // Purpose: Playlist sidebar.
 // ------------------------------------------------------------
 pub fn view<'a>(
+    shared: impl Iterator<Item = (&'a str, &'a str)>,
     playlists: &'a [PlaylistEntry],
     name_input: &'a str,
     rename_target: Option<&'a str>,
@@ -23,6 +24,22 @@ pub fn view<'a>(
     palette: AppPalette,
 ) -> Element<'a, Message> {
     let mut list = column![].spacing(6);
+    let mut shared = shared.peekable();
+    if shared.peek().is_some() {
+        list = list.push(text("Synced").size(12).color(palette.muted));
+        for (key, name) in shared {
+            list = list.push(
+                button(text(name).size(14))
+                    .padding([6, 8])
+                    .width(Length::Fill)
+                    .on_press(Message::Server(crate::app::ServerMessage::Play(
+                        key.to_owned(),
+                    )))
+                    .style(theme::quiet_button(palette)),
+            );
+        }
+        list = list.push(text("On this computer").size(12).color(palette.muted));
+    }
     if playlists.is_empty() {
         list = list.push(
             text("Save the queue to keep a playlist.")

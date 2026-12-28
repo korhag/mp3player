@@ -1,0 +1,36 @@
+{
+  "name": "soundkeep",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "tsc --noEmit && node server/build.mjs",
+    "start": "node server/server.mjs",
+    "test": "node --test test/*.test.mjs",
+    "test:browser": "node test/browser.mjs"
+  },
+  "dependencies": {
+    "@breezystack/lamejs": "1.2.7",
+    "idb": "8.0.4",
+    "ipaddr.js": "2.5.0",
+    "lucide-react": "0.545.0",
+    "mpg123-decoder": "1.0.3",
+    "music-metadata": "11.16.1",
+    "qrcode": "1.5.4",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "playwright-core": "1.66.1",
+    "sharp": "0.34.5",
+    "typescript": "5.9.3",
+    "vite": "7.3.8"
+  },
+  "optionalDependencies": {
+    "@ffmpeg-installer/linux-x64": "4.1.0"
+  }
+}

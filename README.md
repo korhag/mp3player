@@ -1,6 +1,46 @@
 # Soundkeep
 
-Soundkeep is a music and podcast player. Install it from this project folder to add it to your application menu.
+Soundkeep is a music and podcast player for [desktop](#desktop-installation) and the [iPhone Home Screen](#iphone-home-screen).
+
+## iPhone Home Screen
+
+1. Connect the iPhone to Tailscale using the same account as the private Soundkeep server. Open the server's HTTPS link in Safari on iOS 17 or later.
+2. Tap **Share → Add to Home Screen**, enable **Open as Web App** if offered, then tap **Add**. Launch Soundkeep **from its new icon** while connected. Tap the version at the top and wait for **Ready offline**. Safari and the installed app can have separate storage.
+3. On the updated desktop app, enter the same link in **Settings → Server** and choose **Connect**. This view also shows a QR code and **Copy link**. Choose **Share Podcast Index credentials** if your desktop already has them.
+4. In the installed app open **Settings → Podcast Index**. Enter the eight-digit code within five minutes or enter your key and secret directly. The code works once. The phone keeps credentials in local encrypted storage. Use **Forget credentials** to clear them.
+
+### Listening and syncing
+
+- Tap a download arrow to save audio. Folder and playlist menus can download several tracks at once. Keep the app open during large transfers. Open **Library → Downloads** to retry interrupted transfers or remove copies. The browser can reclaim space under storage pressure.
+- With internet but no Tailscale, Soundkeep tries Podcast Index and public RSS feeds directly. Some hosts block browser requests. For another way to discover shows, tap **Search Apple Podcasts** in the search results. This sends the query to [Apple’s directory](https://performance-partners.apple.com/search-api) without your Podcast Index credentials. If a host blocks downloads, reconnect to the private server for the fallback or import an audio file. With no internet, browse cached shows and play downloaded audio.
+- Tap the mini player for the full controls. Start playback before locking the phone. Background playback and lock-screen controls depend on iOS. Tap **Clip** and **End clip** to save a range. Sync sends the range and notes. Tap download on a clip to render an MP3, or play it from a downloaded parent episode.
+- The badge distinguishes a connected server, an unreachable server and an offline device. Tap it for the last successful sync, pending changes and a manual check. Favorites, groups, saved items, notes, clips, lists, episode progress and named music playlists sync on reconnect. Downloads, active queues, mixed playlists and settings stay on each device.
+- Use **Library → Folders → Upload to server** on desktop or add files to the indexed folders below. Desktop music playlists sync once all tracks can be matched by content. Synced playlists appear separately on desktop and leave the original M3U8 files intact.
+- For a new release, tap **Update available** and confirm the install. Soundkeep verifies the files before reopening and keeps the previous version for rollback. The version button shows the build and restore option.
+
+### Hosting on a private Linux server
+
+Use a trusted, single-user server with Node.js 24 or newer, npm, Git, systemd user services and a signed-in Tailscale user with HTTPS enabled. From the checkout, run the installer as the account that owns it.
+
+```sh
+bash server/install-host.sh
+```
+
+The installer sets up a loopback service on port 8788 and Tailscale Serve on HTTPS port 8443. If Tailscale denies the route, run the following command in an administrator terminal on that server.
+
+```sh
+sudo tailscale serve --bg --https=8443 http://127.0.0.1:8788
+```
+
+Use the private `https://<server>.<tailnet>.ts.net:8443/` address printed by `tailscale serve status`. Keep the backend on loopback. It relies on Tailscale Serve for the owner's login header. Devices signed in as another user or tagged devices will be refused. Leave Funnel off.
+
+The service indexes `~/Music/Soundkeep` in place. To change folders, set `SOUNDKEEP_MUSIC_ROOTS=/path/to/music:/another/folder` in `~/.config/soundkeep/server.env` and run `systemctl --user restart soundkeep.service`. Subfolders are scanned every minute and symlinks are skipped. Back up the database and uploaded music under `~/.local/share/soundkeep-server` along with the original indexed folders.
+
+On this checkout the installer enables a local post-merge hook. A fast-forward pull on `main` builds and tests a staged release, switches the user service and checks its health. Run `bash server/publish.sh` manually after other update methods. Use `journalctl --user -u soundkeep.service` to diagnose startup issues. Enable systemd lingering for the service account if it needs to run while logged out.
+
+To test a development checkout, use `npm ci`, `npm run build` and `npm test`. The mobile integration suite uses temporary data and silent audio. Install the matching Playwright browsers with `npx playwright-core install chromium webkit` and run `npm run test:browser` and `BROWSER=webkit npm run test:browser`. Test Home Screen installation and locked-screen playback on a physical iPhone.
+
+## Desktop installation
 
 Installation builds Soundkeep from source and may take several minutes. You need an internet connection, Rust and Cargo, and the build tools for your operating system. The installer explains any missing dependencies.
 

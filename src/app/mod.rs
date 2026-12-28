@@ -8,6 +8,7 @@ mod menu;
 mod playback;
 mod podcasts;
 mod saved;
+mod server;
 mod settings;
 mod updates;
 
@@ -34,6 +35,7 @@ pub use folders::FolderMessage;
 pub use menu::{MenuState, MenuTarget};
 pub use podcasts::PodcastMessage;
 pub use saved::{ClipField, DeleteSaved, SavedMessage, SavedSection, TransferAction};
+pub use server::ServerMessage;
 pub(crate) use saved::{Dialog as SavedDialog, item_text as saved_item_text};
 pub use settings::{FavoritesTransferAction, SettingsTab};
 pub(crate) use updates::Updater;
@@ -62,6 +64,7 @@ pub enum LoadMode {
 // ------------------------------------------------------------
 #[derive(Debug, Clone)]
 pub enum Message {
+    Server(ServerMessage),
     Tick,
     TogglePlay,
     Next,
@@ -131,6 +134,7 @@ pub enum Message {
 // Purpose: The running player: queue, audio, sidebar, and podcasts.
 // ------------------------------------------------------------
 pub struct State {
+    pub(crate) server: server::Connection,
     pub(crate) audio: AudioHandle,
     pub(crate) queue: Queue,
     pub(crate) folders: folders::FolderBrowser,
@@ -233,6 +237,7 @@ fn boot() -> (State, Task<Message>) {
         tasks.push(Task::done(Message::Podcast(PodcastMessage::CheckKey)));
     }
     tasks.push(state.check_for_updates(false));
+    tasks.push(state.server_message(ServerMessage::Poll));
     let task = if tasks.is_empty() {
         Task::none()
     } else {
@@ -247,6 +252,7 @@ fn view(state: &State) -> Element<'_, Message> {
 
 fn update(state: &mut State, message: Message) -> Task<Message> {
     match message {
+        Message::Server(message) => state.server_message(message),
         Message::Tick => state.on_tick(),
         Message::TogglePlay => state.toggle_play(),
         Message::Next => state.skip_next(false),
@@ -460,6 +466,7 @@ fn subscription(_state: &State) -> Subscription<Message> {
     Subscription::batch([
         iced::time::every(config::TICK).map(|_| Message::Tick),
         iced::time::every(Duration::from_secs(30)).map(|_| Message::PollForUpdates),
+        iced::time::every(Duration::from_secs(10)).map(|_| Message::Server(ServerMessage::Poll)),
         iced::event::listen_with(crate::tasks::shortcuts_and_drops),
         crate::tasks::ipc_subscription(),
     ])
@@ -491,6 +498,7 @@ impl State {
             .filter(|feed| podcasts.is_favorite(feed))
             .unwrap_or_default();
         Self {
+            server: server::Connection::load(),
             audio: AudioHandle::start(settings.volume),
             queue,
             folders: folders::FolderBrowser::from_settings(settings),

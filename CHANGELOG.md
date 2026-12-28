@@ -7,6 +7,31 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-28
+
+### Added
+
+- A desktop test checks that the newest changelog entry matches the app version, has a valid date and includes release notes.
+
+### Changed
+
+- Codex and Cursor now require a version bump and dated release notes for every completed change, including documentation and maintenance.
+
+### Fixed
+
+- The server now identifies itself to podcast hosts with the current Soundkeep release version.
+
+## [0.6.0] - 2026-12-28
+
+### Added
+
+- Search Apple Podcasts on request when direct Podcast Index search is unavailable.
+- Install Soundkeep from your private server on the iPhone Home Screen. Listen to downloads offline, choose any desktop theme and install releases with the update badge.
+- Connect in Settings → Server to sync podcast favorites, groups, saved episodes, clips, notes, lists and listening positions. Transfer Podcast Index credentials with a one-time code.
+- Upload selected music folders from Library or index existing server folders. Stream individual tracks and keep songs, playlists and podcast episodes offline.
+- Sync named music playlists by track content, keeping local M3U8 files, active queues and download choices on each device.
+- Capture clips and notes offline and sync them on reconnect. Download or export clip audio on request and control playback from the lock screen on supported devices.
+
 ## [0.5.0] - 2026-12-10
 
 ### Added

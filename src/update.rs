@@ -231,6 +231,27 @@ mod tests {
     }
 
     #[test]
+    fn latest_changelog_entry_has_a_date_and_notes_for_the_current_version() {
+        let changelog = include_str!("../CHANGELOG.md");
+        let mut headings = changelog.lines().filter(|line| line.starts_with("## "));
+        assert_eq!(headings.next(), Some("## [Unreleased]"));
+        let prefix = format!("## [{}] - ", config::VERSION);
+        let date = headings
+            .next()
+            .and_then(|heading| heading.strip_prefix(&prefix))
+            .expect("the newest CHANGELOG.md entry must match Cargo.toml");
+        let parsed = date
+            .parse::<chrono::NaiveDate>()
+            .expect("invalid release date");
+        assert_eq!(date, parsed.to_string(), "use YYYY-MM-DD for release dates");
+        let notes = release_notes(changelog, config::VERSION);
+        assert!(
+            notes.lines().any(|line| line.starts_with("• ")),
+            "missing release notes"
+        );
+    }
+
+    #[test]
     fn identity_tracks_build_inputs_independently_of_checkout_path_and_text_line_endings() {
         let first = workspace("1.0.10");
         let other = workspace("1.0.10");

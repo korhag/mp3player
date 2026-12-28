@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+[ "$(git symbolic-ref --short -q HEAD)" = main ] || exit 0
+exec bash server/publish.sh

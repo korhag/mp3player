@@ -13,6 +13,7 @@ pub enum SettingsTab {
     Playback,
     Favorites,
     PodcastIndex,
+    Server,
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -23,6 +23,9 @@ pub fn library(state: &State, palette: AppPalette) -> Element<'_, Message> {
     .spacing(6);
     let body: Element<'_, Message> = if browsing {
         toolbar = toolbar.push(Space::new().width(Length::Fill));
+        if state.server.enabled() {
+            toolbar = toolbar.push(state.upload_button(palette));
+        }
         if !state.folders.roots.is_empty() {
             toolbar = toolbar.push(
                 button(text("Refresh").size(13))
@@ -39,6 +42,7 @@ pub fn library(state: &State, palette: AppPalette) -> Element<'_, Message> {
     } else {
         row![
             super::playlists_view::view(
+                state.server.playlists(),
                 &state.playlists,
                 &state.playlist_name,
                 state.rename_target.as_deref(),

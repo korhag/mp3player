@@ -20,6 +20,7 @@ pub fn view(state: &State, palette: AppPalette) -> Element<'_, Message> {
         (SettingsTab::Playback, "Playback"),
         (SettingsTab::Favorites, "Favorites"),
         (SettingsTab::PodcastIndex, "Podcast Index"),
+        (SettingsTab::Server, "Server"),
     ] {
         let entry = button(text(label).size(13))
             .padding([6, 12])
@@ -34,6 +35,7 @@ pub fn view(state: &State, palette: AppPalette) -> Element<'_, Message> {
         SettingsTab::Playback => playback(state, palette),
         SettingsTab::Favorites => favorites(state, palette),
         SettingsTab::PodcastIndex => podcast_index(state, palette),
+        SettingsTab::Server => state.server_view(palette),
     };
     let card = container(section)
         .padding(16)
