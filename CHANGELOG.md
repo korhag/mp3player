@@ -7,6 +7,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-29
+
+### Fixed
+
+- The iPhone mini player and tabs stay below the scrolling list, keeping the last item within reach.
+- Resuming from the Lock Screen, Control Center or headphones now checks playback progress and retries a stalled episode once from the paused position.
+
 ## [0.7.0] - 2026-12-29
 
 ### Added

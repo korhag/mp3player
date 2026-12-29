@@ -30,9 +30,20 @@
 :root[style*='color-scheme: light'] {
   --ink: color-mix(in srgb, var(--text), black 20%);
 }
+html,
 body {
   margin: 0;
-  overscroll-behavior-x: none;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+/* Keep both bars in the layout even when iOS moves its visual viewport. */
+#root {
+  height: 100dvh;
+  display: grid;
+  grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr);
+}
+#root:has(.full, dialog[open]) > main {
+  overflow: hidden;
 }
 button,
 select,
@@ -189,6 +200,7 @@ nav [aria-current] {
 header,
 main,
 .dock {
+  width: 100%;
   max-width: var(--width);
   margin: 0 auto;
   padding: 0 var(--edge);
@@ -256,7 +268,10 @@ header {
   font-size: 13px;
 }
 main {
-  padding-bottom: calc(var(--bottom) + 166px);
+  grid-row: 2;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding-bottom: 18px;
   animation: in 0.22s ease-out;
 }
 .hero {
@@ -401,7 +416,7 @@ textarea::placeholder {
 }
 .sticky {
   position: sticky;
-  top: var(--top);
+  top: 0;
   background: var(--background);
   z-index: 2;
   padding: 6px 0;
@@ -524,21 +539,7 @@ textarea::placeholder {
   visibility: hidden;
 }
 .installhelp {
-  max-width: var(--width);
-  padding: 0 var(--edge);
-  margin: 0 auto 10px;
-}
-header {
-  position: sticky;
-  top: 0;
-  z-index: 3;
-  background: var(--background);
-}
-.sticky {
-  top: calc(68px + var(--top));
-}
-header:has(.update) ~ main .sticky {
-  top: calc(114px + var(--top));
+  margin-bottom: 10px;
 }
 @media (max-width: 414px) {
   .tabs:has(button:nth-child(6)) {
@@ -723,13 +724,7 @@ select {
   padding: 0 12px;
 }
 footer {
-  position: fixed;
-  bottom: 0;
-  left: 0;
-  right: 0;
-  z-index: 4;
   padding: 8px 0 var(--bottom);
-  background: linear-gradient(transparent, var(--background) 28%);
 }
 .dock {
   padding: 0 max(10px, var(--edge) - 7px);

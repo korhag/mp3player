@@ -237,7 +237,6 @@ function App() {
     document.querySelector('meta[name=theme-color]')!.setAttribute('content', theme.colors.background)
   }, [theme])
   useEffect(() => {
-    document.body.style.overflow = content || full ? 'hidden' : ''
     if (content) {
       modal.current?.showModal()
       if (modal.current) modal.current.scrollTop = 0
@@ -270,14 +269,14 @@ function App() {
           </button>
         )}
       </header>
-      {installing && (
-        <div className="installhelp">
-          <button className="sub wide" onClick={() => sheet(<InstallHelp />)}>
-            Install on your Home Screen
-          </button>
-        </div>
-      )}
       <main key={p.tab}>
+        {installing && (
+          <div className="installhelp">
+            <button className="sub wide" onClick={() => sheet(<InstallHelp />)}>
+              Install on your Home Screen
+            </button>
+          </div>
+        )}
         {p.tab === 'Library' ? (
           <Library />
         ) : p.tab === 'Settings' ? (

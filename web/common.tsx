@@ -100,9 +100,12 @@ export function useHoldDrag(
         return
       }
       event.preventDefault()
-      const edge = 72
-      if (event.clientY < edge) window.scrollBy(0, -14)
-      else if (event.clientY > innerHeight - edge) window.scrollBy(0, 14)
+      const list = document.querySelector('main')
+      if (!list) return
+      const { top, bottom, height } = list.getBoundingClientRect()
+      const edge = Math.min(72, height / 3)
+      if (event.clientY < top + edge) list.scrollBy(0, -14)
+      else if (event.clientY > bottom - edge) list.scrollBy(0, 14)
       const target = hit(event.clientX, event.clientY)
       setOver(target ? target.kind + ':' + target.id : '')
     }

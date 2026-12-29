@@ -282,7 +282,6 @@ export function Podcasts() {
     }
     Fail(false)
     B(true)
-    if (!older) window.scrollTo(0, 0)
     try {
       const fresh = await refresh(cached, older, force || older)
       if (ticket !== opening.current) return

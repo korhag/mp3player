@@ -218,7 +218,7 @@ export function navigate(tab: string, section?: string) {
   if (tab === 'Podcasts' && section !== undefined) state.prefs.selected = section
   if (tab === 'Library' && section) state.prefs.section = section
   save('prefs')
-  window.scrollTo(0, 0)
+  document.querySelector('main')?.scrollTo(0, 0)
 }
 export function entryShow(e: Entry) {
   if (!e.episode) return

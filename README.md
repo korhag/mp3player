@@ -46,11 +46,11 @@ To test a development checkout, use `npm ci`, `npm run build` and `npm test`. Th
 
 Browser tests cannot prove iOS background audio. On the installed Home Screen app:
 
-1. Play a streamed podcast, lock the phone for several minutes, then unlock and confirm it either kept playing or offers **Resume playback**.
-2. Repeat with a downloaded episode.
-3. Switch to another app such as Notes, then return to Soundkeep. Playback should not restart by itself if you had paused it.
-4. Use the lock-screen play, pause, skip and rewind controls.
-5. Open **Saved → Shows**, create a list, and add a show with Select or drag and drop.
+1. Stream a podcast, lock the iPhone and pause mid-sentence. Tap Play on the Lock Screen. Listen for the next words through the speaker while the phone stays locked. Repeat after a longer pause. A moving timer alone does not confirm playback.
+2. Repeat with a downloaded episode offline and with AirPods. Also try Control Center while using another app. If playback stays silent, check **Settings → Downloads → Recent playback events** for the Play request, playback position, audio session state and any retry.
+3. Check skip and rewind on the Lock Screen. Pause, switch apps and return to Soundkeep. It should stay paused.
+4. Scroll a long **Saved → Shows** list, dismiss the keyboard after a search, rotate the phone and minimize Now Playing. Check that the last show scrolls above the mini player, the tabs stay at the bottom and the header clears the clock.
+5. Create a list and add a show with Select or drag and drop.
 6. Choose songs with **Add from Files**, play one after an offline relaunch, then optionally upload it to the server.
 
 ## Desktop installation
