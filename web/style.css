@@ -1092,8 +1092,31 @@ body.dragging {
 .hold {
   touch-action: pan-y;
 }
-details.playbacklog small {
-  display: block;
+.playbacklog {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.playbacklog li {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  column-gap: 14px;
+  padding: 9px 0;
+  border-top: 1px solid var(--line);
+  font-size: 14px;
+}
+.playbacklog time {
+  color: var(--quiet);
+  font-variant-numeric: tabular-nums;
+}
+.playbacklog strong {
+  overflow-wrap: anywhere;
+}
+.sheet .playbacklog small {
+  grid-column: 2;
+  margin: 1px 0 0;
 }
 @media (prefers-reduced-motion: reduce) {
   *,

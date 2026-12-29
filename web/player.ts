@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react'
-import { edit, notify, progress, save, state, toast, type Download, type Entry } from './data'
+import { edit, notify, progress, save, state, toast, version, type Download, type Entry } from './data'
 import { read, remove } from './downloads'
+import { recordEvent } from './playbackEvents'
 
 export const audio = document.createElement('audio')
 audio.preload = 'auto'
@@ -37,28 +38,32 @@ let ticket = 0,
   pending: number | null = null,
   seekTimer = 0
 const media = navigator.mediaSession
+// Only comparison builds delegate Play and Pause to the browser.
+const systemControls = import.meta.env.VITE_TEST_NATIVE_CONTROLS === '1'
 const session = (navigator as Navigator & {
   audioSession?: EventTarget & { type: string; readonly state?: string }
 }).audioSession
 let sessionWasActive = false
-let resumeCheck: { from: number; retried: boolean; timer?: number } | undefined
+type ResumeCheck = {
+  from: number
+  retried: boolean
+  sample?: number
+  waiting?: boolean
+  bufferedEnd?: number
+  timer?: number
+}
+let resumeCheck: ResumeCheck | undefined
+let playAttempt = 0
 let baseTime = 0
-const history: { t: number; kind: string; detail?: string }[] = []
 const ticks = new EventTarget()
 const subscribe = (fn: () => void) => {
   ticks.addEventListener('tick', fn)
   return () => ticks.removeEventListener('tick', fn)
 }
 export const usePlayhead = () => useSyncExternalStore(subscribe, () => player.time)
-export function playbackLog() {
-  return history.slice()
-}
 function log(kind: string, detail?: string) {
-  history.push({ t: Date.now(), kind, detail })
-  if (history.length > 40) history.shift()
-  try {
-    sessionStorage.setItem('soundkeep-playback', JSON.stringify(history))
-  } catch {}
+  const parts = [detail, liveTime().toFixed(2) + 's', document.visibilityState, session?.state]
+  recordEvent(kind, parts.filter(Boolean).join(' · '))
 }
 function liveTime() {
   if (pending !== null) return pending
@@ -73,11 +78,13 @@ function persist(force = false) {
   if (!e || !loaded || starting || finished || player.seeking || (!force && Date.now() - lastSave < 10000))
     return
   lastSave = Date.now()
-  state.prefs.position = player.time
+  // A visibility change, seeked event or update can force a save mid-recovery.
+  const position = resumeCheck ? Math.max(0, resumeCheck.from - baseTime) : player.time
+  state.prefs.position = position
   save('prefs', false)
   if (e.episode && !e.clip) {
-    const played = player.duration > 0 && player.duration - player.time <= 30
-    edit({ ['progress:' + e.url]: { played, seconds: played ? 0 : player.time } })
+    const played = player.duration > 0 && player.duration - position <= 30
+    edit({ ['progress:' + e.url]: { played, seconds: played ? 0 : position } })
   }
 }
 function applySeek() {
@@ -140,60 +147,89 @@ function status() {
   if (!audio.paused && !resumeCheck) persist()
   ticks.dispatchEvent(new Event('tick'))
 }
-function playbackDetails() {
-  return [audio.currentTime.toFixed(2) + 's', document.visibilityState, session?.state]
-    .filter(Boolean)
-    .join(' · ')
-}
 function cancelResumeCheck() {
   clearTimeout(resumeCheck?.timer)
   resumeCheck = undefined
 }
-// Now Playing can extrapolate the clock even when the media element is stuck.
-// Check the element directly, including when background timeupdate events are sparse.
+// Now Playing can extrapolate a moving clock. Require two advancing samples of
+// the media element itself. One early timeupdate can be followed by a stall.
 function checkResume(timeout = false) {
   const check = resumeCheck
   if (!check) return
   if (!wanted || audio.paused || audio.ended || audio.error || session?.state === 'interrupted')
     return cancelResumeCheck()
-  const inactive = sessionWasActive && session?.state === 'inactive'
-  if (audio.currentTime > check.from + 0.05 && !inactive) {
-    log('resumed', playbackDetails())
-    return cancelResumeCheck()
-  }
-  if (audio.seeking || player.buffering || audio.readyState < audio.HAVE_FUTURE_DATA) {
+  if (player.seeking || audio.seeking) {
     clearTimeout(check.timer)
     check.timer = undefined
+    check.sample = undefined
     return
   }
+  // A background handoff can stop at "waiting" without ever sending canplay.
+  // Give the stream time to load, but don't leave Play blocked indefinitely.
+  const waiting = starting || audio.readyState < audio.HAVE_FUTURE_DATA
+  if (check.waiting !== waiting) {
+    clearTimeout(check.timer)
+    check.timer = undefined
+    check.waiting = waiting
+    check.bufferedEnd = undefined
+    timeout = false
+  }
+  const time = audio.currentTime
+  if (waiting || (sessionWasActive && session?.state === 'inactive')) check.sample = undefined
+  else if (time > check.from + 0.05) {
+    if (check.sample === undefined) {
+      check.sample = time
+      // Background pages sometimes get their first sample only at the timeout.
+      if (timeout) {
+        check.timer = undefined
+        timeout = false
+      }
+    } else if (time >= check.sample + 0.5) {
+      log('resumed')
+      // Some restores advance after the initial seek without another playing
+      // event. Keep the button and the system controls in sync in that case.
+      if (!player.playing || player.loading || player.buffering) {
+        player.loading = player.buffering = player.interrupted = player.failed = false
+        changed()
+        prepareNext()
+      }
+      return cancelResumeCheck()
+    }
+  }
   if (!timeout) {
-    check.timer ??= window.setTimeout(() => checkResume(true), 1500)
+    check.timer ??= window.setTimeout(() => checkResume(true), waiting ? 8000 : 1500)
     return
   }
   check.timer = undefined
-  log(check.retried ? 'resume-stalled' : 'resume-retry', playbackDetails())
+  log(check.retried ? 'resume-stalled' : 'resume-retry', waiting ? 'waiting' : undefined)
   // Keep the same source, including offline blob URLs. An inactive session
   // can have advanced silently, so return to the pause point even on failure.
   audio.pause()
   try {
-    audio.currentTime = check.from
+    if (!starting) audio.currentTime = check.from
   } catch {
     log('resume-seek-failed')
     return cancelResumeCheck()
   }
-  if (check.retried) return cancelResumeCheck()
+  check.sample = undefined
+  if (check.retried) {
+    cancelResumeCheck()
+    playAttempt++
+    player.loading = player.buffering = false
+    player.interrupted = true
+    changed()
+    return
+  }
   check.retried = true
   play()
 }
 async function play() {
-  const id = ticket
+  const attempt = ++playAttempt
   try {
     if (session)
       try {
-        // Re-request the playback category if iOS released the audio session.
-        if (resumeCheck && session.state === 'inactive' && session.type === 'playback')
-          session.type = 'auto'
-        session.type = 'playback'
+        // Keep the playback category stable across pauses and queue changes.
+        if (session.type !== 'playback') session.type = 'playback'
       } catch {
         /* iOS selects its default audio session. */
       }
@@ -204,11 +240,12 @@ async function play() {
     const started = audio.play()
     checkResume()
     await started
-    if (id === ticket && wanted) log('play', playbackDetails())
+    if (attempt === playAttempt && wanted) log('play')
   } catch (err) {
-    if (id !== ticket || !wanted) return
-    log('play-error', (err as Error).name)
-    if ((err as Error).name === 'AbortError') return
+    if (attempt !== playAttempt || !wanted) return
+    // A system Pause may reject play() before the element's pause event arrives.
+    if (err instanceof DOMException && err.name === 'AbortError') return
+    log('play-error', err instanceof DOMException ? err.name : 'Error')
     cancelResumeCheck()
     player.loading = false
     player.failed = true
@@ -216,18 +253,21 @@ async function play() {
     toast('Tap play to resume or check the audio source.')
   }
 }
-function reset() {
-  cancelResumeCheck()
-  sessionWasActive = false
+function reset(continuing = false) {
   persist(true)
+  cancelResumeCheck()
+  if (!continuing) sessionWasActive = false
+  playAttempt++
   ticket++
   loaded = false
   finished = false
   starting = false
   pending = null
   clearTimeout(seekTimer)
-  audio.pause()
-  audio.removeAttribute('src')
+  if (!continuing) {
+    audio.pause()
+    audio.removeAttribute('src')
+  }
   if (object) {
     URL.revokeObjectURL(object)
     object = ''
@@ -260,7 +300,7 @@ function localCopy(e: Entry) {
       : null)
   )
 }
-async function open(position?: number) {
+async function open(position?: number, continuing = false) {
   const e = current()
   if (!e) return
   const id = ++ticket
@@ -317,15 +357,20 @@ async function open(position?: number) {
   audio.onloadedmetadata = () => {
     if (id !== ticket) return
     starting = false
-    const target = pending ?? player.time
-    if (target && (!Number.isFinite(audio.duration) || baseTime + target < audio.duration))
-      audio.currentTime = baseTime + target
-    else if (!target) pending = null
+    // The element normally applies the initial offset when metadata arrives.
+    // Repeating that seek can interrupt the pending play() on WebKit.
+    const target = baseTime + (pending ?? player.time)
+    if (Math.abs(audio.currentTime - target) > 0.1) applySeek()
+    else {
+      pending = null
+      player.seeking = false
+    }
     status()
-    if (pending !== null) applySeek()
   }
   audio.src = object || e.url
   if (offset) audio.currentTime = offset
+  if (continuing || offset) resumeCheck = { from: offset, retried: false }
+  log(continuing ? 'queue-next' : 'start', object ? 'local' : 'stream')
   await play()
 }
 export function retryPlayback() {
@@ -339,22 +384,35 @@ export function retryPlayback() {
   } else {
     // A second command can arrive before the next timeupdate.
     checkResume()
-    if (resumeCheck) return
+    if (resumeCheck) {
+      // Preserve the retry limit but pass a fresh user gesture through to
+      // a pending play() when iOS hasn't started the next item yet.
+      if (resumeCheck.waiting) play()
+      return
+    }
     if (!starting && !player.seeking) resumeCheck = { from: audio.currentTime, retried: false }
     play()
   }
 }
 function pause() {
+  playAttempt++
+  if (!loaded) ticket++ // A local file may still be opening.
   cancelResumeCheck()
   userPaused = true
   wanted = false
-  player.interrupted = false
+  player.interrupted = player.loading = player.buffering = false
   audio.pause()
+  // iOS can suspend the page before it delivers the queued pause event.
+  player.time = liveTime()
+  persist(true)
+  changed()
 }
 export function toggle() {
   if (!current()) return
-  if (!loaded || audio.error || finished || audio.paused) retryPlayback()
-  else {
+  if (!loaded || audio.error || finished || audio.paused) {
+    log('user-play')
+    retryPlayback()
+  } else {
     pause()
     log('user-pause')
   }
@@ -432,18 +490,23 @@ export function step(direction: number, automatic = false) {
   const i = order[cursor]
   if (i !== undefined) {
     const restart = i === p.index
-    reset()
+    // The ended element is already paused. Replace the source directly to
+    // avoid reporting an empty player between consecutive episodes.
+    reset(automatic)
     p.index = i
     p.position = 0
     save('prefs')
-    open(restart ? 0 : undefined)
+    open(restart ? 0 : undefined, automatic)
   } else if (automatic) {
+    log('queue-end')
+    changed()
     p.position = 0
     save('prefs')
   } else if (direction < 0) seek(0)
 }
 function finish() {
   if (finished || !loaded) return
+  log('ended')
   cancelResumeCheck()
   finished = true
   wanted = false
@@ -453,10 +516,10 @@ function finish() {
 }
 function reconcile() {
   player.playing = !audio.paused
-  player.loading = starting || audio.readyState < 2
+  player.loading = loaded && !audio.paused && (starting || audio.readyState < 2)
   if (wanted && audio.paused && !userPaused && !finished) {
     player.interrupted = true
-    log('interrupted', document.hidden ? 'hidden' : 'visible')
+    log('interrupted')
   }
   if (!audio.paused) {
     player.interrupted = false
@@ -467,27 +530,40 @@ function reconcile() {
 export function restore() {
   player.time = state.prefs.position
   player.duration = current()?.duration || 0
-  try {
-    const saved = JSON.parse(sessionStorage.getItem('soundkeep-playback') || '[]')
-    if (Array.isArray(saved)) history.push(...saved.slice(-40))
-  } catch {}
+  log('launch', 'v' + version + (systemControls ? ' · System controls' : ' · Soundkeep controls'))
   document.body.append(audio)
   session?.addEventListener?.('statechange', () => {
     if (loaded && session.state === 'active') sessionWasActive = true
     if (session.state === 'interrupted') cancelResumeCheck()
-    log('audio-session', playbackDetails())
+    log('audio-session')
   })
   audio.addEventListener('timeupdate', status)
+  audio.addEventListener('play', () => {
+    if (audio.paused || !loaded) return
+    // WebKit can operate the element directly without calling our handlers.
+    if (userPaused || !wanted || player.interrupted) {
+      if (!starting && !player.seeking)
+        resumeCheck = { from: baseTime + state.prefs.position, retried: false }
+      userPaused = false
+      wanted = true
+      checkResume()
+    }
+    log('media-play')
+  })
   audio.addEventListener('pause', () => {
     // A rapid resume or an internal retry can overtake the queued pause event.
-    if (!audio.paused) return
+    // Leave a natural end to finish(), which knows whether a next item exists.
+    if (!audio.paused || audio.ended || !loaded || finished) return
     cancelResumeCheck()
     status()
-    persist(true)
-    if (wanted && !userPaused && !finished) {
-      player.interrupted = true
-      log('pause', document.hidden ? 'hidden' : 'visible')
-    } else log('pause')
+    if (!userPaused) persist(true)
+    if (systemControls && !player.interrupted && session?.state !== 'interrupted') {
+      userPaused = true
+      wanted = false
+    }
+    if (wanted && !userPaused) player.interrupted = true
+    player.loading = player.buffering = false
+    log('pause')
     changed()
   })
   audio.addEventListener('playing', () => {
@@ -500,11 +576,28 @@ export function restore() {
     log('playing')
   })
   audio.addEventListener('waiting', () => {
+    if (audio.paused || !loaded) return
     player.loading = true
     player.buffering = true
     checkResume()
     notify()
-    log('waiting')
+    log('waiting', 'readyState ' + audio.readyState)
+  })
+  audio.addEventListener('stalled', () => {
+    if (loaded && !audio.paused) log('stalled', 'readyState ' + audio.readyState)
+  })
+  audio.addEventListener('progress', () => {
+    // WebKit can repeatedly fire progress with an empty or unchanged buffer.
+    // Give a slow stream more time only if it actually gained playable data.
+    if (!resumeCheck?.waiting) return
+    const ranges = audio.buffered
+    if (!ranges.length) return
+    const end = ranges.end(ranges.length - 1)
+    if (end <= (resumeCheck.bufferedEnd ?? 0)) return
+    resumeCheck.bufferedEnd = end
+    clearTimeout(resumeCheck.timer)
+    resumeCheck.timer = undefined
+    checkResume()
   })
   audio.addEventListener('canplay', () => {
     player.buffering = false
@@ -518,7 +611,7 @@ export function restore() {
     status()
     persist(true)
     notify()
-    log('seeked', String(player.time))
+    log('seeked')
   })
   audio.addEventListener('ended', finish)
   audio.addEventListener('error', () => {
@@ -527,43 +620,47 @@ export function restore() {
       player.loading = player.buffering = false
       player.failed = true
       changed()
-      log('error')
+      log('error', 'media ' + (audio.error?.code ?? 'unknown'))
       toast('Audio unavailable. Try downloading it first.')
     }
   })
-  const hide = () => {
+  const hide = (event: Event) => {
     persist(true)
-    log('hidden')
+    log(event.type === 'pagehide' ? 'pagehide' : 'hidden')
   }
-  const show = () => {
-    log('visible')
+  const show = (event: Event) => {
+    log(event.type === 'pageshow' ? 'pageshow' : 'visible')
     reconcile()
   }
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) hide()
-    else show()
+  document.addEventListener('visibilitychange', (event) => {
+    if (document.hidden) hide(event)
+    else show(event)
   })
   window.addEventListener('pagehide', hide)
   window.addEventListener('pageshow', show)
   if (media) {
     const actions: Partial<Record<MediaSessionAction, MediaSessionActionHandler>> = {
-      play: () => {
-        log('remote-play', playbackDetails())
-        retryPlayback()
-      },
-      pause: () => {
-        log('remote-pause', playbackDetails())
-        pause()
-      },
       previoustrack: () => step(-1),
       nexttrack: () => step(1),
       seekforward: (a) => skip(a.seekOffset || state.prefs.forward),
       seekbackward: (a) => skip(-(a.seekOffset || state.prefs.back)),
       seekto: (a) => seek(a.seekTime || 0),
     }
+    if (!systemControls) {
+      actions.play = () => {
+        log('remote-play')
+        retryPlayback()
+      }
+      actions.pause = () => {
+        log('remote-pause')
+        pause()
+      }
+    }
     for (const [action, handler] of Object.entries(actions))
       try {
         media.setActionHandler(action as MediaSessionAction, handler)
-      } catch {}
+      } catch {
+        log('unsupported-control', action)
+      }
   }
 }

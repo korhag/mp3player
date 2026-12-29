@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import {
+  Activity,
   ArrowDownToLine,
   ChevronRight,
   Check,
@@ -34,7 +35,8 @@ import {
 import { bytes, Hero, useSheet } from './common'
 import { index } from './podcasts'
 import { Transfer } from './saved'
-import { checkpoint, playbackLog } from './player'
+import { checkpoint } from './player'
+import { usePlaybackEvents } from './playbackEvents'
 
 export function Badge() {
   const { checked, connected, checking } = state
@@ -257,6 +259,46 @@ function ThemePicker() {
     </>
   )
 }
+function PlaybackEvents() {
+  const events = usePlaybackEvents()
+  const lifecycle = ['launch', 'visible', 'hidden', 'pageshow', 'pagehide', 'audio-session', 'unsupported-control']
+  const hasPlayback = events.some((e) => !lifecycle.includes(e.kind))
+  const copy = async () => {
+    try {
+      const lines = events.map((e) => [new Date(e.t).toLocaleString(), e.kind, e.detail].join(' · '))
+      await navigator.clipboard.writeText(lines.join('\n'))
+      toast('Playback events copied.')
+    } catch {
+      toast('Could not copy. Select the events or take a screenshot.')
+    }
+  }
+  return (
+    <>
+      <h2>Playback events</h2>
+      {hasPlayback ? (
+        <>
+          <div className="flex">
+            <small>Newest first · On this device</small>
+            <button className="sub" onClick={copy}>
+              Copy events
+            </button>
+          </div>
+          <ol className="playbacklog">
+            {events.slice().reverse().map((e, i) => (
+              <li key={events.length - i}>
+                <time>{new Date(e.t).toLocaleTimeString()}</time>
+                <strong>{e.kind}</strong>
+                <small>{e.detail}</small>
+              </li>
+            ))}
+          </ol>
+        </>
+      ) : (
+        <p>No playback events yet. Play an episode or a song to see events here.</p>
+      )}
+    </>
+  )
+}
 function Storage() {
   const [estimate, E] = useState<StorageEstimate>({}),
     [persist, P] = useState(false)
@@ -292,19 +334,11 @@ function Storage() {
         Keep Soundkeep open while downloading large files. Interrupted downloads retry when you come
         back.
       </p>
-      {!!playbackLog().length && (
-        <details className="playbacklog">
-          <summary>Recent playback events</summary>
-          {playbackLog()
-            .slice(-12)
-            .map((event, i) => (
-              <small key={i}>
-                {new Date(event.t).toLocaleTimeString()} · {event.kind}
-                {event.detail ? ' · ' + event.detail : ''}
-              </small>
-            ))}
-        </details>
-      )}
+      <button className="action" onClick={() => sheet(<PlaybackEvents />)}>
+        <Activity />
+        Playback events
+        <ChevronRight className="right" size={16} />
+      </button>
       <button
         className="primary"
         onClick={() => {
@@ -386,6 +420,7 @@ export function Settings() {
             </select>
           </label>
         ))}
+        {button(Activity, 'Playback events', '', () => sheet(<PlaybackEvents />))}
       </section>
       <section className="panel">
         {button(KeyRound, 'Podcast Index', state.credentials ? 'Paired' : 'Set up', () =>

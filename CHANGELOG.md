@@ -7,6 +7,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-30
+
+### Added
+
+- **Settings → Playback events** shows a live history that stays on the device across launches. Copy recent events without episode titles or addresses to help diagnose silent playback.
+
+### Fixed
+
+- The web player protects the pause point while checking for steady playback and retries a stalled resume once, including when a stream stops receiving data.
+- Moving to the next episode no longer clears the audio source between tracks. The event history distinguishes episode endings from remote Play and Pause requests.
+
 ## [0.7.1] - 2026-12-29
 
 ### Fixed

@@ -247,6 +247,13 @@ test('installed app, QR code and verified release match the build', async (t) =>
   const home = await (await fetch(f.url)).text()
   assert(home.includes(release.version + '+' + release.id))
   assert(home.includes('apple-touch-icon'))
+  assert(home.includes('href="/manifest.webmanifest"'))
+  const manifest = await (await fetch(f.url + '/manifest.webmanifest')).json()
+  assert.equal(manifest.name, 'Soundkeep')
+  assert.equal(manifest.display, 'standalone')
+  for (const key of ['id', 'start_url', 'scope']) {
+    assert.equal(new URL(manifest[key], f.url).href, f.url + '/')
+  }
   assert.equal((await f.api('install.png')).headers.get('content-type'), 'image/png')
   for (const [path, expected] of Object.entries(release.integrity)) {
     const res = await fetch(f.url + '/release/' + release.id + path)
