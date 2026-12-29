@@ -55,7 +55,9 @@ Browser tests cannot prove iOS background audio. On the installed Home Screen ap
 5. Create a list and add a show with Select or drag and drop.
 6. Choose songs with **Add from Files**, play one after an offline relaunch, then optionally upload it to the server.
 
-In the normal build, `remote-play` records a request reaching Soundkeep. `media-play` records a change in the audio element. `resumed` means its position advanced steadily. Only listening confirms audible output. Check for `resume-retry`, `resume-stalled`, a fresh `launch` or an `ended` event followed by `queue-next` or `queue-end`.
+In the normal build, `remote-play` means Soundkeep received Play. `media-play` records a change in the audio element. If the clock stays frozen in the background, `resume-retry · reload` means Soundkeep is reloading the same audio once at the pause point. Look for `resumed` if the clock advances steadily or `resume-stalled` if Soundkeep pauses after the retry. Only listening confirms audible output.
+
+If you see `pagehide` followed by a new `launch`, compare the two positions. Soundkeep should reopen paused near the last saved second. These events indicate a new page load but cannot tell which app iOS opened from the Lock Screen. For a natural end, look for `ended` followed by `queue-next` or `queue-end`.
 
 For a comparison build in a test checkout, set `VITE_TEST_NATIVE_CONTROLS=1` for both `npm run build` and `node test/player.mjs`. This leaves Play and Pause to the browser and keeps the other controls and metadata. Expect media element events without `remote-play` or `remote-pause`. Repeat the same iPhone checks with the same source. Unset the variable and rebuild for the normal Soundkeep controls.
 

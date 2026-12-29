@@ -7,6 +7,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-30
+
+### Fixed
+
+- When background Play reports success but the episode stays frozen, Soundkeep reloads the same audio once at the pause point.
+- Pausing again during recovery keeps your place, even if the browser resets the audio to zero.
+- Soundkeep saves a local copy of your position when the player leaves the screen so a fresh launch can recover the last few seconds if the normal save was interrupted.
+
 ## [0.8.0] - 2026-12-30
 
 ### Added

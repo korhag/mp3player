@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react'
-import { edit, notify, progress, save, state, toast, version, type Download, type Entry } from './data'
+import { edit, notify, progress, save, state, toast, uid, version, type Download, type Entry } from './data'
 import { read, remove } from './downloads'
 import { recordEvent } from './playbackEvents'
 
@@ -73,14 +73,38 @@ function liveTime() {
 export function checkpoint() {
   persist(true)
 }
+// A pagehide handler can finish while its IndexedDB transaction is still
+// pending. Pair a small synchronous checkpoint with this specific queue item.
+const positionKey = 'soundkeep-position'
+function rememberPosition(seconds: number) {
+  const p = state.prefs
+  p.position = seconds
+  if (!p.playbackId) return
+  try {
+    localStorage.setItem(positionKey, JSON.stringify({ id: p.playbackId, seconds }))
+  } catch {
+    // Normal saves still work when localStorage is unavailable.
+  }
+}
+function recoverPosition() {
+  const p = state.prefs
+  if (!p.playbackId || !current()) return
+  try {
+    const saved = JSON.parse(localStorage.getItem(positionKey) || 'null')
+    if (saved?.id === p.playbackId && Number.isFinite(saved.seconds) && saved.seconds >= 0)
+      p.position = saved.seconds
+  } catch {
+    // Keep the position from IndexedDB.
+  }
+}
 function persist(force = false) {
   const e = current()
   if (!e || !loaded || starting || finished || player.seeking || (!force && Date.now() - lastSave < 10000))
     return
   lastSave = Date.now()
   // A visibility change, seeked event or update can force a save mid-recovery.
-  const position = resumeCheck ? Math.max(0, resumeCheck.from - baseTime) : player.time
-  state.prefs.position = position
+  const position = resumeCheck ? Math.max(0, resumeCheck.from - baseTime) : liveTime()
+  rememberPosition(position)
   save('prefs', false)
   if (e.episode && !e.clip) {
     const played = player.duration > 0 && player.duration - position <= 30
@@ -109,7 +133,7 @@ export function seek(seconds: number) {
   player.time = next
   player.seeking = true
   player.failed = false
-  state.prefs.position = next
+  rememberPosition(next)
   notify()
   ticks.dispatchEvent(new Event('tick'))
   clearTimeout(seekTimer)
@@ -201,9 +225,30 @@ function checkResume(timeout = false) {
     return
   }
   check.timer = undefined
-  log(check.retried ? 'resume-stalled' : 'resume-retry', waiting ? 'waiting' : undefined)
-  // Keep the same source, including offline blob URLs. An inactive session
-  // can have advanced silently, so return to the pause point even on failure.
+  // WebKit can fire playing and resolve play() in the background while the
+  // clock stays exactly at the pause point. Seeking on that decoder can leave
+  // it frozen. Reinitialize it once, retaining the element and its blob or URL.
+  const frozen = document.hidden && !waiting && Math.abs(time - check.from) < 0.05
+  if (!check.retried && frozen && (object || navigator.onLine)) {
+    log('resume-retry', 'reload')
+    check.retried = true
+    check.sample = undefined
+    pending = player.time = Math.max(0, check.from - baseTime)
+    starting = player.loading = true
+    player.buffering = false
+    audio.load()
+    // The existing loadedmetadata handler also restores this offset if the
+    // browser does not accept a seek until it has read the stream headers.
+    try {
+      if (check.from) audio.currentTime = check.from
+    } catch {
+      log('resume-seek-deferred')
+    }
+    play()
+    return
+  }
+  log(check.retried ? 'resume-stalled' : 'resume-retry', waiting ? 'waiting' : 'seek')
+  // An inactive session can advance silently. Keep its original pause point.
   audio.pause()
   try {
     if (!starting) audio.currentTime = check.from
@@ -255,6 +300,7 @@ async function play() {
 }
 function reset(continuing = false) {
   persist(true)
+  state.prefs.playbackId = ''
   cancelResumeCheck()
   if (!continuing) sessionWasActive = false
   playAttempt++
@@ -307,7 +353,9 @@ async function open(position?: number, continuing = false) {
   player.duration = e.duration
   player.time = position ?? pending ?? (e.episode && !e.clip ? progress(e.url).seconds : 0)
   pending = player.time
+  state.prefs.playbackId = uid()
   state.prefs.position = player.time
+  save('prefs', false)
   player.loading = true
   player.failed = false
   notify()
@@ -361,6 +409,7 @@ async function open(position?: number, continuing = false) {
     // Repeating that seek can interrupt the pending play() on WebKit.
     const target = baseTime + (pending ?? player.time)
     if (Math.abs(audio.currentTime - target) > 0.1) applySeek()
+    else if (audio.paused && audio.seeking) player.seeking = true
     else {
       pending = null
       player.seeking = false
@@ -500,7 +549,8 @@ export function step(direction: number, automatic = false) {
   } else if (automatic) {
     log('queue-end')
     changed()
-    p.position = 0
+    rememberPosition(0)
+    p.playbackId = ''
     save('prefs')
   } else if (direction < 0) seek(0)
 }
@@ -528,6 +578,7 @@ function reconcile() {
   changed()
 }
 export function restore() {
+  recoverPosition()
   player.time = state.prefs.position
   player.duration = current()?.duration || 0
   log('launch', 'v' + version + (systemControls ? ' · System controls' : ' · Soundkeep controls'))
@@ -606,6 +657,14 @@ export function restore() {
     notify()
   })
   audio.addEventListener('seeked', () => {
+    if (!loaded || starting || audio.seeking) return
+    // If Pause overtook the reload, WebKit can report the requested offset
+    // at loadedmetadata but finish the seek at zero. Correct it once, paused.
+    if (audio.paused && pending !== null && audio.currentTime < 0.1 && baseTime + pending > 0.1) {
+      applySeek()
+      pending = null
+      return
+    }
     player.seeking = false
     pending = null
     status()

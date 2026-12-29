@@ -132,6 +132,91 @@ async function checkWaiting() {
   assert((await position()) < before + 1.5)
 }
 
+async function checkBackgroundFreeze(pauseAgain = false) {
+  // A real play() resolves, but the clock never advances and seeking on the
+  // same loaded resource has no effect. Only reloading the resource frees it.
+  await visibility(true)
+  await remote('pause')
+  await button('Play').waitFor()
+  const before = await audio.evaluate((a, pauseAgain) => {
+    const t = a.currentTime
+    delete navigator.audioSession.state
+    window.reloads = 0
+    Object.defineProperty(a, 'currentTime', { configurable: true, get: () => t, set: () => {} })
+    a.load = () => {
+      window.reloads++
+      delete a.currentTime
+      if (pauseAgain) {
+        // A second Pause arrives during the reload. WebKit can then finish
+        // the initial seek at zero after reporting the expected offset.
+        a.addEventListener('play', () => {
+          if (window.handlers.pause) window.handlers.pause({ action: 'pause' })
+          else a.pause()
+        }, { once: true })
+        a.addEventListener('seeked', () => {
+          Object.defineProperty(a, 'currentTime', {
+            configurable: true,
+            get: () => 0.01,
+            set: (target) => {
+              delete a.currentTime
+              a.currentTime = target
+              window.corrected = true
+            },
+          })
+        }, { capture: true, once: true })
+      }
+      HTMLMediaElement.prototype.load.call(a)
+    }
+    return { t, src: a.src }
+  }, pauseAgain)
+  await remote('play')
+  await page.waitForFunction(() => window.reloads === 1)
+  if (pauseAgain) {
+    await page.waitForFunction(() => window.corrected && !document.querySelector('audio').seeking)
+    await button('Play').waitFor()
+    assert(await audio.evaluate((a) => a.paused))
+    assert(Math.abs((await position()) - before.t) < 0.15)
+    await visibility(false)
+    await click('Play')
+  }
+  await advancing(before.t + 0.6)
+  const after = await position()
+  assert(after < before.t + 2, 'The recovery should preserve the original pause point')
+  assert.equal(await audio.evaluate((a) => a.src), before.src)
+  assert.match((await retries()).at(-1).detail, /reload.*hidden/)
+  await page.waitForFunction(() => {
+    const log = JSON.parse(localStorage.getItem('soundkeep-playback'))
+    return log.findLastIndex((e) => e.kind === 'resumed') > log.findLastIndex((e) => e.kind === 'resume-retry')
+  })
+  assert.equal(await page.evaluate(() => window.reloads), 1)
+  if (!pauseAgain) await visibility(false)
+}
+
+async function checkInterruptedSave() {
+  // Model a pagehide where the IndexedDB write doesn't finish before a new
+  // launch. The clock is ahead of the last timeupdate and the last DB save.
+  const end = await audio.evaluate((a) => {
+    const old = a.currentTime
+    const put = IDBObjectStore.prototype.put
+    IDBObjectStore.prototype.put = function (value, key) {
+      if (this.name === 'meta' && key === 'prefs') value = { ...value, position: old }
+      return put.call(this, value, key)
+    }
+    const end = old + 7.8
+    Object.defineProperty(a, 'currentTime', { configurable: true, get: () => end })
+    window.dispatchEvent(new Event('pagehide'))
+    return end
+  })
+  await page.reload()
+  await button('Play').waitFor()
+  assert(await audio.evaluate((a) => a.paused))
+  const launch = (await events()).findLast((e) => e.kind === 'launch')
+  assert(launch.detail.includes(end.toFixed(2) + 's'), launch.detail)
+  await click('Play')
+  await advancing(end)
+  assert((await position()) < end + 1.5)
+}
+
 async function checkEventsAndQueue() {
   const saved = await position()
   await click('Settings')
@@ -166,6 +251,9 @@ async function checkEventsAndQueue() {
   await advancing(saved)
   assert((await position()) < saved + 1.5)
   await checkWaiting()
+  await checkBackgroundFreeze()
+  await checkBackgroundFreeze(true)
+  await checkInterruptedSave()
 
   // End an episode while hidden. The next entry should use the same element
   // without clearing its source or briefly publishing a system Pause.
@@ -196,6 +284,10 @@ async function checkEventsAndQueue() {
   await visibility(false)
   assert(await audio.evaluate((a) => a.paused))
   assert((await events()).length <= 60)
+  // A checkpoint from a completed item must not rewind the next launch.
+  await page.reload()
+  await button('Play').waitFor()
+  assert.match((await events()).findLast((e) => e.kind === 'launch').detail, / · 0\.00s · /)
 }
 
 try {

@@ -122,6 +122,7 @@ export const state = {
     queue: [] as Entry[],
     index: 0,
     position: 0,
+    playbackId: '',
     shuffle: false,
     repeat: 0,
     playlists: [] as { name: string; entries: Entry[] }[],
