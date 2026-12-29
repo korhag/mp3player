@@ -1084,6 +1084,22 @@ dialog .toast {
     gap: 3px;
   }
 }
+body.dragging {
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.dropok {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  background: var(--wash);
+}
+.hold {
+  touch-action: pan-y;
+}
+details.playbacklog small {
+  display: block;
+}
 @media (prefers-reduced-motion: reduce) {
   *,
   *:before,

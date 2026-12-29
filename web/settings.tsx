@@ -34,7 +34,7 @@ import {
 import { bytes, Hero, useSheet } from './common'
 import { index } from './podcasts'
 import { Transfer } from './saved'
-import { checkpoint } from './player'
+import { checkpoint, playbackLog } from './player'
 
 export function Badge() {
   const { checked, connected, checking } = state
@@ -292,6 +292,19 @@ function Storage() {
         Keep Soundkeep open while downloading large files. Interrupted downloads retry when you come
         back.
       </p>
+      {!!playbackLog().length && (
+        <details className="playbacklog">
+          <summary>Recent playback events</summary>
+          {playbackLog()
+            .slice(-12)
+            .map((event, i) => (
+              <small key={i}>
+                {new Date(event.t).toLocaleTimeString()} · {event.kind}
+                {event.detail ? ' · ' + event.detail : ''}
+              </small>
+            ))}
+        </details>
+      )}
       <button
         className="primary"
         onClick={() => {

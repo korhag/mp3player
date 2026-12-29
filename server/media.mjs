@@ -190,7 +190,9 @@ export async function library(db, dir, roots = []) {
     : null
   if (roots.length) refresh().catch(() => console.warn('Library refresh failed'))
   const byHash = db.prepare('SELECT data FROM tracks WHERE hash=? LIMIT 1')
-  async function upload({ hash, path, total, offset }, bytes) {
+  const byPath = db.prepare('SELECT hash FROM tracks WHERE path=?')
+  const known = db.prepare('SELECT hash FROM tracks WHERE hash=? UNION SELECT hash FROM indexed WHERE hash=? LIMIT 1')
+  async function upload({ hash, path, total, offset, keep }, bytes) {
     const ext = extname(path || '').toLowerCase()
     requireThat(
       /^[0-9a-f]{64}$/.test(hash) &&
@@ -206,6 +208,11 @@ export async function library(db, dir, roots = []) {
     )
     lock.add(hash)
     try {
+      if (keep) {
+        if (known.get(hash, hash)) return { offset: total, existing: true }
+        const taken = byPath.get(path)
+        requireThat(!taken || taken.hash === hash, 'That path already belongs to another track', 409)
+      }
       const file = join(dir, hash),
         tmp = file + '.part'
       let current = await size(tmp)
@@ -229,11 +236,20 @@ export async function library(db, dir, roots = []) {
       } else requireThat(total === existing, 'Size mismatch', 409)
       let info = JSON.parse(byHash.get(hash)?.data || 'null')
       if (!info) info = await describe(file, path, hash, dir)
-      db.prepare('INSERT OR REPLACE INTO tracks VALUES(?,?,?)').run(
-        path,
-        hash,
-        JSON.stringify({ ...info, path: 'Uploads/' + path }),
-      )
+      if (keep) {
+        const taken = byPath.get(path)
+        requireThat(!taken || taken.hash === hash, 'That path already belongs to another track', 409)
+        db.prepare('INSERT OR IGNORE INTO tracks VALUES(?,?,?)').run(
+          path,
+          hash,
+          JSON.stringify({ ...info, path: 'Uploads/' + path }),
+        )
+      } else
+        db.prepare('INSERT OR REPLACE INTO tracks VALUES(?,?,?)').run(
+          path,
+          hash,
+          JSON.stringify({ ...info, path: 'Uploads/' + path }),
+        )
       changed()
       return { offset: total }
     } finally {

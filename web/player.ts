@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react'
-import { edit, notify, progress, save, state, toast, type Entry } from './data'
+import { edit, notify, progress, save, state, toast, type Download, type Entry } from './data'
 import { read, remove } from './downloads'
 
 export const audio = document.createElement('audio')
@@ -9,54 +9,107 @@ export const player = {
   duration: 0,
   playing: false,
   loading: false,
+  seeking: false,
+  buffering: false,
+  interrupted: false,
+  failed: false,
   mark: null as number | null,
 }
 export function current() {
   return state.prefs.queue[state.prefs.index]
+}
+export function statusText() {
+  if (player.failed) return 'Playback failed'
+  if (player.seeking) return 'Seeking…'
+  if (player.buffering) return 'Buffering…'
+  if (player.loading) return 'Loading…'
+  if (player.interrupted) return 'Paused'
+  return ''
 }
 let ticket = 0,
   object = '',
   lastSave = 0,
   loaded = false,
   starting = false,
-  finished = false
+  finished = false,
+  userPaused = false,
+  wanted = false,
+  pending: number | null = null,
+  seekTimer = 0
 const media = navigator.mediaSession
 let baseTime = 0
-// Only the two player views need to render on every playhead tick.
+const history: { t: number; kind: string; detail?: string }[] = []
 const ticks = new EventTarget()
 const subscribe = (fn: () => void) => {
   ticks.addEventListener('tick', fn)
   return () => ticks.removeEventListener('tick', fn)
 }
 export const usePlayhead = () => useSyncExternalStore(subscribe, () => player.time)
+export function playbackLog() {
+  return history.slice()
+}
+function log(kind: string, detail?: string) {
+  history.push({ t: Date.now(), kind, detail })
+  if (history.length > 40) history.shift()
+  try {
+    sessionStorage.setItem('soundkeep-playback', JSON.stringify(history))
+  } catch {}
+}
+function liveTime() {
+  if (pending !== null) return pending
+  if (loaded && !starting) return Math.max(0, audio.currentTime - baseTime)
+  return player.time
+}
 export function checkpoint() {
   persist(true)
 }
 function persist(force = false) {
   const e = current()
-  if (!e || !loaded || starting || finished || (!force && Date.now() - lastSave < 10000)) return
+  if (!e || !loaded || starting || finished || player.seeking || (!force && Date.now() - lastSave < 10000))
+    return
   lastSave = Date.now()
   state.prefs.position = player.time
   save('prefs', false)
-  if (e.episode && !e.clip && player.time >= 1) {
+  if (e.episode && !e.clip) {
     const played = player.duration > 0 && player.duration - player.time <= 30
     edit({ ['progress:' + e.url]: { played, seconds: played ? 0 : player.time } })
+  }
+}
+function applySeek() {
+  if (pending === null || !loaded || starting) return
+  const target = pending
+  player.seeking = true
+  player.time = target
+  try {
+    audio.currentTime = baseTime + target
+  } catch {
+    player.seeking = false
+    player.failed = true
+    notify()
   }
 }
 export function seek(seconds: number) {
   const e = current()
   if (!e) return
-  player.time = Math.max(0, Math.min(player.duration || Infinity, seconds))
-  state.prefs.position = player.time
-  if (loaded) {
-    audio.currentTime = baseTime + player.time
-    persist(true)
-  } else save('prefs', false)
+  const next = Math.max(0, Math.min(player.duration || Infinity, seconds))
+  pending = next
+  player.time = next
+  player.seeking = true
+  player.failed = false
+  state.prefs.position = next
   notify()
+  ticks.dispatchEvent(new Event('tick'))
+  clearTimeout(seekTimer)
+  seekTimer = window.setTimeout(() => {
+    if (!loaded) {
+      save('prefs', false)
+      return
+    }
+    applySeek()
+  }, 80)
 }
 export function skip(seconds: number) {
-  seek(player.time + seconds)
-  persist(true)
+  seek(liveTime() + seconds)
 }
 function changed() {
   player.playing = !audio.paused
@@ -65,7 +118,7 @@ function changed() {
 }
 function status() {
   const e = current()
-  if (!e || !loaded || starting || finished) return
+  if (!e || !loaded || starting || finished || player.seeking) return
   player.time = Math.max(0, audio.currentTime - baseTime)
   player.duration = e.clip ? e.duration : Number.isFinite(audio.duration) ? audio.duration : e.duration
   if (e.clip && player.time >= player.duration) {
@@ -89,11 +142,18 @@ async function play() {
       } catch {
         /* iOS selects its default audio session. */
       }
+    wanted = true
+    userPaused = false
+    player.interrupted = false
+    player.failed = false
     await audio.play()
+    log('play')
   } catch (err) {
     if ((err as Error).name !== 'AbortError') {
       player.loading = false
+      player.failed = true
       notify()
+      log('play-error', (err as Error).name)
       toast('Tap play to resume or check the audio source.')
     }
   }
@@ -104,6 +164,8 @@ function reset() {
   loaded = false
   finished = false
   starting = false
+  pending = null
+  clearTimeout(seekTimer)
   audio.pause()
   audio.removeAttribute('src')
   if (object) {
@@ -112,7 +174,8 @@ function reset() {
   }
   player.time = player.duration = baseTime = 0
   player.mark = null
-  player.loading = player.playing = false
+  player.loading = player.playing = player.seeking = player.buffering = false
+  player.interrupted = player.failed = false
 }
 let prepared: { file: string; blob: Blob } | undefined
 function prepareNext() {
@@ -129,41 +192,54 @@ function prepareNext() {
       })
       .catch(() => {})
 }
+function localCopy(e: Entry) {
+  return (
+    state.downloads[e.id] ||
+    (e.clip && e.episode
+      ? state.downloads['episode:' + JSON.stringify([e.episode.feed_url, e.episode.guid])]
+      : null)
+  )
+}
 async function open(position?: number) {
   const e = current()
   if (!e) return
   const id = ++ticket
   player.duration = e.duration
-  player.time = position ?? (e.episode && !e.clip ? progress(e.url).seconds : 0)
+  player.time = position ?? pending ?? (e.episode && !e.clip ? progress(e.url).seconds : 0)
+  pending = player.time
   state.prefs.position = player.time
   player.loading = true
+  player.failed = false
   notify()
-  const local =
-    state.downloads[e.id] ||
-    (e.clip && e.episode
-      ? state.downloads['episode:' + JSON.stringify([e.episode.feed_url, e.episode.guid])]
-      : null)
+  const local = localCopy(e)
   if (local)
     try {
       const blob = prepared?.file === local.file ? prepared.blob : await read(local)
       if (id !== ticket) return
       object = URL.createObjectURL(blob)
     } catch {
-      await remove(local.entry.id)
-      toast('Download missing. Re-download to listen offline.')
+      if ((local as Download).imported) toast('Could not read this imported file.')
+      else {
+        await remove(local.entry.id)
+        toast('Download missing. Re-download to listen offline.')
+      }
     }
   if (id !== ticket) return
   if (!object && ((!e.episode && !state.connected) || !navigator.onLine)) {
     player.loading = false
+    player.failed = true
     notify()
     return toast(
       e.episode
         ? 'Download this episode before going offline.'
-        : 'Connect to Soundkeep to stream this track.',
+        : local?.imported
+          ? 'This imported file is missing from this device.'
+          : 'Connect to Soundkeep to stream this track.',
     )
   }
   if (!object && !/^(https?:\/\/|\/api\/v1\/audio\/)/.test(e.url)) {
     player.loading = false
+    player.failed = true
     return toast('Unsupported audio URL')
   }
   baseTime = object && local?.entry.clip ? 0 : (e.clip?.range.start_ms || 0) / 1000
@@ -177,17 +253,30 @@ async function open(position?: number) {
       })
     } catch {}
   loaded = starting = true
-  const offset = baseTime + player.time
+  const offset = baseTime + (pending ?? player.time)
   audio.onloadedmetadata = () => {
     if (id !== ticket) return
     starting = false
-    if (offset && (!Number.isFinite(audio.duration) || offset < audio.duration))
-      audio.currentTime = offset
+    const target = pending ?? player.time
+    if (target && (!Number.isFinite(audio.duration) || baseTime + target < audio.duration))
+      audio.currentTime = baseTime + target
+    else if (!target) pending = null
     status()
+    if (pending !== null) applySeek()
   }
   audio.src = object || e.url
   if (offset) audio.currentTime = offset
   await play()
+}
+export function retryPlayback() {
+  player.failed = false
+  player.interrupted = false
+  if (!current()) return
+  if (!loaded || audio.error || finished) {
+    if (finished) state.prefs.position = 0
+    reset()
+    open(state.prefs.position)
+  } else play()
 }
 export function toggle() {
   if (!current()) return
@@ -196,7 +285,13 @@ export function toggle() {
     reset()
     open(state.prefs.position)
   } else if (audio.paused) play()
-  else audio.pause()
+  else {
+    userPaused = true
+    wanted = false
+    player.interrupted = false
+    audio.pause()
+    log('user-pause')
+  }
 }
 export function playQueue(entries: Entry[], idx = 0, position?: number) {
   reset()
@@ -259,7 +354,7 @@ export function toggleShuffle() {
 export function step(direction: number, automatic = false) {
   const p = state.prefs
   if (!p.queue.length) return
-  if (direction < 0 && player.time > 3) {
+  if (direction < 0 && liveTime() > 3) {
     seek(0)
     return
   }
@@ -284,48 +379,102 @@ export function step(direction: number, automatic = false) {
 function finish() {
   if (finished || !loaded) return
   finished = true
+  wanted = false
   const e = current()
   if (e?.episode && !e.clip) edit({ ['progress:' + e.url]: { played: true, seconds: 0 } })
   step(1, true)
 }
+function reconcile() {
+  player.playing = !audio.paused
+  player.loading = starting || audio.readyState < 2
+  if (wanted && audio.paused && !userPaused && !finished) {
+    player.interrupted = true
+    log('interrupted', document.hidden ? 'hidden' : 'visible')
+  }
+  if (!audio.paused) {
+    player.interrupted = false
+    status()
+  }
+  changed()
+}
 export function restore() {
   player.time = state.prefs.position
   player.duration = current()?.duration || 0
+  try {
+    const saved = JSON.parse(sessionStorage.getItem('soundkeep-playback') || '[]')
+    if (Array.isArray(saved)) history.push(...saved.slice(-40))
+  } catch {}
   document.body.append(audio)
   audio.addEventListener('timeupdate', status)
   audio.addEventListener('pause', () => {
     persist(true)
+    if (wanted && !userPaused && !finished) {
+      player.interrupted = true
+      log('pause', document.hidden ? 'hidden' : 'visible')
+    } else log('pause')
     changed()
   })
   audio.addEventListener('playing', () => {
-    player.loading = false
+    player.loading = player.buffering = player.interrupted = player.failed = false
     changed()
     prepareNext()
+    log('playing')
   })
   audio.addEventListener('waiting', () => {
     player.loading = true
+    player.buffering = true
     notify()
+    log('waiting')
+  })
+  audio.addEventListener('canplay', () => {
+    player.buffering = false
+    if (!starting) player.loading = false
+    notify()
+  })
+  audio.addEventListener('seeked', () => {
+    player.seeking = false
+    pending = null
+    status()
+    persist(true)
+    notify()
+    log('seeked', String(player.time))
   })
   audio.addEventListener('ended', finish)
   audio.addEventListener('error', () => {
     if (loaded) {
-      player.loading = false
+      player.loading = player.buffering = false
+      player.failed = true
       changed()
+      log('error')
       toast('Audio unavailable. Try downloading it first.')
     }
   })
+  const hide = () => {
+    persist(true)
+    log('hidden')
+  }
+  const show = () => {
+    log('visible')
+    reconcile()
+  }
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) persist(true)
+    if (document.hidden) hide()
+    else show()
   })
-  window.addEventListener('pagehide', () => persist(true))
+  window.addEventListener('pagehide', hide)
+  window.addEventListener('pageshow', show)
   if (media) {
     const actions: Partial<Record<MediaSessionAction, MediaSessionActionHandler>> = {
       play: () => audio.paused && toggle(),
-      pause: () => audio.pause(),
+      pause: () => {
+        userPaused = true
+        wanted = false
+        audio.pause()
+      },
       previoustrack: () => step(-1),
       nexttrack: () => step(1),
-      seekforward: () => skip(state.prefs.forward),
-      seekbackward: () => skip(-state.prefs.back),
+      seekforward: (a) => skip(a.seekOffset || state.prefs.forward),
+      seekbackward: (a) => skip(-(a.seekOffset || state.prefs.back)),
       seekto: (a) => seek(a.seekTime || 0),
     }
     for (const [action, handler] of Object.entries(actions))

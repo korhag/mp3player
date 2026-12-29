@@ -12,8 +12,10 @@ Soundkeep is a music and podcast player for [desktop](#desktop-installation) and
 ### Listening and syncing
 
 - Tap a download arrow to save audio. Folder and playlist menus can download several tracks at once. Keep the app open during large transfers. Open **Library → Downloads** to retry interrupted transfers or remove copies. The browser can reclaim space under storage pressure.
+- Open **Library → Music → Add from Files** to copy songs from the iPhone into Soundkeep. Choose several files, confirm one destination folder, and wait for the copy to finish. Soundkeep cannot delete the originals. Keep a backup, then remove files in Files only after you confirm they play offline. Use **Select → Upload to server** when you want a private-server copy. Uploads never start just because the phone reconnects.
+- Open **Saved → Shows** to create lists, collapse them, and drop a show onto a list or onto another show. **Select → Add to list** does the same without dragging.
 - With internet but no Tailscale, Soundkeep tries Podcast Index and public RSS feeds directly. Some hosts block browser requests. For another way to discover shows, tap **Search Apple Podcasts** in the search results. This sends the query to [Apple’s directory](https://performance-partners.apple.com/search-api) without your Podcast Index credentials. If a host blocks downloads, reconnect to the private server for the fallback or import an audio file. With no internet, browse cached shows and play downloaded audio.
-- Tap the mini player for the full controls. Start playback before locking the phone. Background playback and lock-screen controls depend on iOS. Tap **Clip** and **End clip** to save a range. Sync sends the range and notes. Tap download on a clip to render an MP3, or play it from a downloaded parent episode.
+- Tap the mini player for the full controls. Start playback before locking the phone. Background playback and lock-screen controls depend on iOS. If playback stops after you lock the phone or switch apps, reopen Soundkeep and tap **Resume playback**. Settings → Downloads lists recent playback events from this device. Tap **Clip** and **End clip** to save a range. Sync sends the range and notes. Tap download on a clip to render an MP3, or play it from a downloaded parent episode.
 - The badge distinguishes a connected server, an unreachable server and an offline device. Tap it for the last successful sync, pending changes and a manual check. Favorites, groups, saved items, notes, clips, lists, episode progress and named music playlists sync on reconnect. Downloads, active queues, mixed playlists and settings stay on each device.
 - Use **Library → Folders → Upload to server** on desktop or add files to the indexed folders below. Desktop music playlists sync once all tracks can be matched by content. Synced playlists appear separately on desktop and leave the original M3U8 files intact.
 - For a new release, tap **Update available** and confirm the install. Soundkeep verifies the files before reopening and keeps the previous version for rollback. The version button shows the build and restore option.
@@ -39,6 +41,17 @@ The service indexes `~/Music/Soundkeep` in place. To change folders, set `SOUNDK
 On this checkout the installer enables a local post-merge hook. A fast-forward pull on `main` builds and tests a staged release, switches the user service and checks its health. Run `bash server/publish.sh` manually after other update methods. Use `journalctl --user -u soundkeep.service` to diagnose startup issues. Enable systemd lingering for the service account if it needs to run while logged out.
 
 To test a development checkout, use `npm ci`, `npm run build` and `npm test`. The mobile integration suite uses temporary data and silent audio. Install the matching Playwright browsers with `npx playwright-core install chromium webkit` and run `npm run test:browser` and `BROWSER=webkit npm run test:browser`. Test Home Screen installation and locked-screen playback on a physical iPhone.
+
+### Installed iPhone checks
+
+Browser tests cannot prove iOS background audio. On the installed Home Screen app:
+
+1. Play a streamed podcast, lock the phone for several minutes, then unlock and confirm it either kept playing or offers **Resume playback**.
+2. Repeat with a downloaded episode.
+3. Switch to another app such as Notes, then return to Soundkeep. Playback should not restart by itself if you had paused it.
+4. Use the lock-screen play, pause, skip and rewind controls.
+5. Open **Saved → Shows**, create a list, and add a show with Select or drag and drop.
+6. Choose songs with **Add from Files**, play one after an offline relaunch, then optionally upload it to the server.
 
 ## Desktop installation
 

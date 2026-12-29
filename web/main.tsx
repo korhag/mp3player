@@ -34,7 +34,19 @@ import { state, init, version, save, useStore, themes, navigate, notify, toast }
 import { Art, DownloadButton, Editor, Options, Sheets, time, useSheet } from './common'
 import { Podcasts, Library, Queue } from './browse'
 import { cleanInterrupted, retry } from './downloads'
-import { usePlayhead, current, restore, player, seek, skip, step, toggle, toggleShuffle } from './player'
+import {
+  usePlayhead,
+  current,
+  restore,
+  player,
+  seek,
+  skip,
+  step,
+  toggle,
+  toggleShuffle,
+  statusText,
+  retryPlayback,
+} from './player'
 import { InstallHelp, Badge, Release, Settings } from './settings'
 import { Saved } from './saved'
 import './style.css'
@@ -49,10 +61,14 @@ function Player({ expand }: { expand: () => void }) {
         <Art src={e.art} title={e.title} />
         <span className="copy">
           <strong>{e.title}</strong>
-          <small>{player.loading ? 'Loading…' : e.artist}</small>
+          <small>{statusText() || e.artist}</small>
         </span>
       </button>
-      <button aria-label={player.playing ? 'Pause' : 'Play'} className="round play" onClick={toggle}>
+      <button
+        aria-label={player.playing ? 'Pause' : player.interrupted || player.failed ? 'Resume' : 'Play'}
+        className="round play"
+        onClick={player.failed ? retryPlayback : toggle}
+      >
         {player.playing ? <Pause /> : <Play />}
       </button>
       <button aria-label="Next" onClick={() => step(1)}>
@@ -124,7 +140,7 @@ function NowPlaying({ close }: { close: () => void }) {
           />
           <div className="flex">
             <small>{time(player.time)}</small>
-            <small>{player.loading ? 'Loading…' : time(player.duration)}</small>
+            <small>{statusText() || time(player.duration)}</small>
           </div>
         </div>
         <div className="transport">
@@ -137,7 +153,7 @@ function NowPlaying({ close }: { close: () => void }) {
           </button>
           <button
             aria-label={player.playing ? 'Pause' : 'Play'}
-            onClick={toggle}
+            onClick={player.failed ? retryPlayback : toggle}
             className="round play big"
           >
             {player.playing ? <Pause /> : <Play />}
@@ -179,6 +195,11 @@ function NowPlaying({ close }: { close: () => void }) {
             {p.repeat === 2 ? <Repeat1 /> : <Repeat />}
           </button>
         </div>
+        {(player.interrupted || player.failed) && (
+          <button className="primary" onClick={retryPlayback}>
+            {player.failed ? 'Retry playback' : 'Resume playback'}
+          </button>
+        )}
         {player.mark !== null && (
           <button
             className="sub"

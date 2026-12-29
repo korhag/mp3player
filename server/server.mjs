@@ -141,7 +141,10 @@ export async function createServer({
         if (post && p === '/api/v1/uploads') return json(await music.upload(await body(req, 8192)))
         if (req.method === 'PUT' && p === '/api/v1/uploads')
           return json(
-            await music.upload({ ...args, total: Number(args.total) }, await body(req, 4194304, true)),
+            await music.upload(
+              { ...args, total: Number(args.total), keep: args.keep === '1' || args.keep === 'true' },
+              await body(req, 4194304, true),
+            ),
           )
         return json({ error: 'Unsupported operation' }, 405)
       }

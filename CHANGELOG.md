@@ -7,6 +7,26 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-29
+
+### Added
+
+- Saved → Shows now keeps named lists as collapsible sections, with New list, Select → Add to list, and long-press drag and drop.
+- Library → Music can copy songs from Files onto this phone, organize them in local folders, and optionally upload the originals to the private server.
+- The player shows Seeking, Buffering and Loading, offers Resume or Retry after an interruption, and keeps a short playback event log on the device.
+
+### Changed
+
+- Opening a show displays saved episodes immediately and refreshes in the background. Rewind, scrubbing and lock-screen seeks share one path and save the settled position once.
+- Phone-only tracks stay in local playlists and are not written into synced playlists.
+
+### Fixed
+
+- Saved shows open through the same loader as Podcasts, so cached episodes appear without waiting on a feed refresh.
+- Mobile uploads skip tracks already on the server and refuse to overwrite another track’s path.
+- Windows builds now record release file paths with forward slashes so update checks can verify `index.html`.
+- Reading tags from a Files import no longer reloads the app, so the new songs appear immediately.
+
 ## [0.6.1] - 2026-12-28
 
 ### Added

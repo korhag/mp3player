@@ -175,7 +175,21 @@ async function directoryEpisodes(s: Show) {
   })
   if (episodes.length) return { ...s, episodes }
 }
-export async function refresh(s: Show, older = false) {
+const inflight = new Map<string, Promise<Show>>()
+const refreshedAt = new Map<string, number>()
+const FRESH_MS = 5 * 60 * 1000
+export function refresh(s: Show, older = false, force = false) {
+  const key = s.feed_url + (older ? ':older' : '')
+  const cached = show(s.feed_url) || s
+  if (!older && !force && cached.episodes.length && Date.now() - (refreshedAt.get(s.feed_url) || 0) < FRESH_MS)
+    return Promise.resolve(cached)
+  const pending = inflight.get(key)
+  if (pending) return pending
+  const job = loadShow(s, older).finally(() => inflight.delete(key))
+  inflight.set(key, job)
+  return job
+}
+async function loadShow(s: Show, older = false) {
   const feed_url = s.feed_url
   let next: Show
   try {
@@ -234,6 +248,7 @@ export async function refresh(s: Show, older = false) {
     state.refresh = state.refresh.filter((u) => u !== feed_url)
     save('refresh')
   }
+  if (!older) refreshedAt.set(feed_url, Date.now())
   return next
 }
 let retrying = false
@@ -250,6 +265,7 @@ window.addEventListener('soundkeep-online', async () => {
   }
 })
 export function matches(title: string, query: string) {
+  if (!query.trim()) return true
   const words = title.toLocaleLowerCase().split(/[^\p{L}\p{N}]+/u)
   return query
     .toLocaleLowerCase()

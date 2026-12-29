@@ -32,6 +32,7 @@ await build({
   root: resolve('web'),
   publicDir: false,
   define: { __THEMES__: JSON.stringify(themes) },
+  worker: { format: 'es' },
   build: { outDir: dir, target: 'safari17', emptyOutDir: true, assetsInlineLimit: 0 },
 })
 const sizes = [180, 192, 512]
@@ -63,7 +64,7 @@ await put(
 await copyFile('web/sw.js', join(dir, 'sw.js'))
 const files = (await readdir(dir, { recursive: true, withFileTypes: true }))
   .filter((f) => f.isFile())
-  .map((f) => join(f.parentPath, f.name).slice(dir.length))
+  .map((f) => join(f.parentPath, f.name).slice(dir.length).replaceAll('\\', '/'))
   .sort()
 const hash = createHash('sha256').update(version)
 for (const f of files) hash.update(f).update(await readFile(dir + f))

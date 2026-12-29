@@ -48,6 +48,92 @@ import { current, player, toggle, playQueue, enqueue } from './player'
 export type Sheet = (contents: ReactNode) => void
 export const Sheets = createContext<Sheet>(() => {})
 export const useSheet = () => useContext(Sheets)
+export type DropHit = { kind: string; id: string }
+export function useHoldDrag(
+  enabled: boolean,
+  onDrop: (ids: string[], hit: DropHit | null) => void,
+  chosen: string[] = [],
+) {
+  const drag = useRef<{ ids: string[]; x: number; y: number; hold: number; active: boolean } | null>(
+    null,
+  )
+  const drop = useRef(onDrop),
+    picks = useRef(chosen)
+  drop.current = onDrop
+  picks.current = chosen
+  const [over, setOver] = useState('')
+  useEffect(() => {
+    if (!enabled) return
+    const hit = (x: number, y: number) => {
+      const node = document.elementFromPoint(x, y)?.closest('[data-drop]') as HTMLElement | null
+      return node ? { kind: node.dataset.drop || '', id: node.dataset.dropId || '' } : null
+    }
+    const clear = () => {
+      document.body.classList.remove('dragging')
+      setOver('')
+      drag.current = null
+    }
+    const start = (event: PointerEvent) => {
+      const source = (event.target as HTMLElement).closest('[data-hold]') as HTMLElement | null
+      if (!source || event.button) return
+      const id = source.dataset.hold || ''
+      drag.current = {
+        ids: picks.current.includes(id) && picks.current.length ? picks.current : [id],
+        x: event.clientX,
+        y: event.clientY,
+        hold: window.setTimeout(() => {
+          if (!drag.current) return
+          drag.current.active = true
+          document.body.classList.add('dragging')
+        }, 380),
+        active: false,
+      }
+    }
+    const move = (event: PointerEvent) => {
+      const current = drag.current
+      if (!current) return
+      if (!current.active) {
+        if (Math.hypot(event.clientX - current.x, event.clientY - current.y) > 12) {
+          clearTimeout(current.hold)
+          drag.current = null
+        }
+        return
+      }
+      event.preventDefault()
+      const edge = 72
+      if (event.clientY < edge) window.scrollBy(0, -14)
+      else if (event.clientY > innerHeight - edge) window.scrollBy(0, 14)
+      const target = hit(event.clientX, event.clientY)
+      setOver(target ? target.kind + ':' + target.id : '')
+    }
+    const end = (event: PointerEvent) => {
+      const current = drag.current
+      if (!current) return
+      clearTimeout(current.hold)
+      if (current.active) {
+        event.preventDefault()
+        drop.current(current.ids, hit(event.clientX, event.clientY))
+      }
+      clear()
+    }
+    const cancel = () => {
+      if (drag.current) clearTimeout(drag.current.hold)
+      clear()
+    }
+    document.addEventListener('pointerdown', start)
+    document.addEventListener('pointermove', move, { passive: false })
+    document.addEventListener('pointerup', end)
+    document.addEventListener('pointercancel', cancel)
+    return () => {
+      cancel()
+      document.removeEventListener('pointerdown', start)
+      document.removeEventListener('pointermove', move)
+      document.removeEventListener('pointerup', end)
+      document.removeEventListener('pointercancel', cancel)
+    }
+  }, [enabled])
+  return over
+}
 export const time = (n: number) => {
   n = Math.max(0, Math.floor(n || 0))
   return (
@@ -206,7 +292,14 @@ export function DownloadButton({ entry: e }: { entry: Entry }) {
       title={label}
       onClick={() => {
         if (done) {
-          if (confirm('Remove this download from this device?')) remove(e.id)
+          if (
+            confirm(
+              state.downloads[e.id]?.imported
+                ? 'Remove this imported copy from Soundkeep? The original file in Files is not deleted.'
+                : 'Remove this download from this device?',
+            )
+          )
+            remove(e.id)
         } else if (queued) cancel(e.id)
         else download(e)
       }}

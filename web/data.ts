@@ -51,7 +51,17 @@ export type Entry = {
   episode?: Episode
   clip?: Clip
 }
-export type Download = { entry: Entry; file: string; size: number; type: string }
+export type Download = {
+  entry: Entry
+  file: string
+  size: number
+  type: string
+  imported?: boolean
+  verified?: boolean
+  filename?: string
+  folder?: string
+  track?: Track
+}
 export type Credentials = { apiKey: string; secret: string }
 type Change = { key: string; value: unknown; op?: string }
 type Release = { version: string; id: string; library?: string }
@@ -115,6 +125,8 @@ export const state = {
     shuffle: false,
     repeat: 0,
     playlists: [] as { name: string; entries: Entry[] }[],
+    collapsed: {} as Record<string, boolean>,
+    folders: [] as string[],
   },
 }
 let messageTimer = 0
@@ -163,6 +175,26 @@ export const trackEntry = (t: Track): Entry => ({
   url: '/api/v1/audio/' + t.hash,
   duration: t.seconds,
 })
+export const imported = (d: Download) => !!d.imported
+export const localTrack = (d: Download): Track =>
+  d.track || {
+    hash: d.entry.id,
+    path: (d.folder || 'On this iPhone') + '/' + (d.filename || d.entry.title),
+    title: d.entry.title,
+    artist: d.entry.artist,
+    album: '',
+    seconds: d.entry.duration,
+  }
+export const localEntry = (d: Download): Entry => ({
+  ...d.entry,
+  url: d.entry.url || '',
+})
+export function localLibrary() {
+  return Object.values(state.downloads)
+    .filter(imported)
+    .map((d) => ({ ...localTrack(d), path: (d.folder || 'On this iPhone') + '/' + (d.filename || d.entry.title) }))
+}
+export const onServer = (id: string) => state.library.some((t) => t.hash === id)
 export const episodeEntry = (e: Episode, s = show(e.feed_url), clip?: Clip): Entry => ({
   id: clip ? 'clip:' + clip.id : 'episode:' + episodeId(e),
   title: clip?.title || e.title,

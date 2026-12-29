@@ -1,4 +1,17 @@
-import { db, notify, save, state, toast, uid, type Entry, type Download } from './data'
+import {
+  check,
+  db,
+  notify,
+  onServer,
+  request,
+  save,
+  state,
+  toast,
+  uid,
+  type Download,
+  type Entry,
+  type Track,
+} from './data'
 import { remote } from './podcasts'
 
 export const transfers = new Map<string, { fraction: number; controller: AbortController }>()
@@ -61,7 +74,7 @@ async function diskWriter(name: string): Promise<Writer | undefined> {
   if (!dir) return
   const file = await dir.getFileHandle(name, { create: true })
   if (file.createWritable) return file.createWritable()
-  const worker = new Worker(new URL('./writer.js', import.meta.url))
+  const worker = new Worker(new URL('./writer.js', import.meta.url), { type: 'module' })
   const send = (msg: object) =>
     new Promise<void>((ok, fail) => {
       worker.onmessage = ({ data }) => (data.ok ? ok() : fail(new DOMException(data.error, data.name)))
@@ -87,10 +100,17 @@ async function diskWriter(name: string): Promise<Writer | undefined> {
 // Commit the catalog before disposing an older copy. Serialize simultaneous
 // finishes so a failure cannot discard another completed download.
 let commits = Promise.resolve()
-function commit(entry: Entry, file: string, size: number, type: string, marker: string) {
+function commit(
+  entry: Entry,
+  file: string,
+  size: number,
+  type: string,
+  marker: string,
+  extra: Partial<Download> = {},
+) {
   const result = commits.then(async () => {
     const old = state.downloads[entry.id]?.file
-    const next = { ...state.downloads, [entry.id]: { entry, file, size, type } }
+    const next = { ...state.downloads, [entry.id]: { entry, file, size, type, ...extra } }
     const tx = (await db).transaction('meta', 'readwrite')
     tx.store.put(next, 'downloads')
     tx.store.delete(marker)
@@ -102,10 +122,15 @@ function commit(entry: Entry, file: string, size: number, type: string, marker: 
   commits = result.catch(() => {})
   return result
 }
-export async function storeFile(entry: Entry, res: Response, signal?: AbortSignal) {
+export async function storeFile(
+  entry: Entry,
+  res: Response,
+  signal?: AbortSignal,
+  extra: Partial<Download> = {},
+) {
   const name = uid()
   const marker = 'partial:' + name
-  const write = () => writeAudio(name, marker, entry, res, signal)
+  const write = () => writeAudio(name, marker, entry, res, signal, extra)
   return navigator.locks ? navigator.locks.request(marker, write) : write()
 }
 async function writeAudio(
@@ -114,6 +139,7 @@ async function writeAudio(
   entry: Entry,
   res: Response,
   signal?: AbortSignal,
+  extra: Partial<Download> = {},
 ) {
   let file = name
   if (!res.body) throw Error('No audio returned')
@@ -157,7 +183,7 @@ async function writeAudio(
     if (writable) await writable.close()
     writable = undefined
     signal?.throwIfAborted()
-    await commit(entry, file, size, type, marker)
+    await commit(entry, file, size, type, marker, extra)
   } catch (err) {
     await reader.cancel().catch(() => {})
     await writable?.abort().catch(() => {})
@@ -269,6 +295,165 @@ export function pump() {
       pump()
     })
   pump()
+}
+const audioExt = /\.(mp3|m4a|aac|wav|flac|ogg|opus|caf|aif|aiff|mp4)$/i
+async function sha256(file: Blob) {
+  const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer())
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('')
+}
+async function tags(file: File) {
+  const empty = { title: '', artist: '', album: '', seconds: 0 }
+  const worker = new Worker(new URL('./tags.ts', import.meta.url), { type: 'module' })
+  try {
+    return await new Promise<typeof empty>((resolve) => {
+      worker.onmessage = ({ data }) => resolve(data)
+      worker.onerror = () => resolve(empty)
+      worker.postMessage(file)
+    })
+  } finally {
+    worker.terminate()
+  }
+}
+function playable(file: File) {
+  const probe = document.createElement('audio')
+  if (file.type && probe.canPlayType(file.type)) return true
+  return audioExt.test(file.name)
+}
+export type ImportResult = {
+  imported: string[]
+  skipped: string[]
+  failed: { name: string; error: string }[]
+}
+export async function importMusic(
+  files: File[],
+  folder: string,
+  signal?: AbortSignal,
+  onProgress?: (done: number, total: number, name: string) => void,
+): Promise<ImportResult> {
+  const result: ImportResult = { imported: [], skipped: [], failed: [] }
+  const dest = folder.trim() || 'On this iPhone'
+  for (const [index, file] of files.entries()) {
+    signal?.throwIfAborted()
+    onProgress?.(index, files.length, file.name)
+    try {
+      if (!file.size) throw Error('Empty file')
+      if (!playable(file)) throw Error('Unsupported audio')
+      const hash = await sha256(file)
+      if (state.downloads[hash]?.imported) {
+        result.skipped.push(file.name)
+        continue
+      }
+      const meta = await tags(file)
+      const title = meta.title || file.name.replace(/\.[^.]+$/, '')
+      const track: Track = {
+        hash,
+        path: dest + '/' + file.name,
+        title,
+        artist: meta.artist,
+        album: meta.album,
+        seconds: meta.seconds,
+      }
+      const entry: Entry = {
+        id: hash,
+        title,
+        artist: meta.artist || meta.album || 'Music',
+        url: '',
+        duration: meta.seconds,
+      }
+      await storeFile(entry, new Response(file), signal, {
+        imported: true,
+        verified: true,
+        filename: file.name,
+        folder: dest,
+        track,
+      })
+      result.imported.push(file.name)
+    } catch (err) {
+      if ((err as Error).name === 'AbortError') throw err
+      result.failed.push({
+        name: file.name,
+        error:
+          (err as Error).name === 'QuotaExceededError'
+            ? 'Storage full'
+            : (err as Error).message || 'Could not import',
+      })
+    }
+  }
+  onProgress?.(files.length, files.length, '')
+  if (!state.prefs.folders.includes(dest)) {
+    state.prefs.folders = [...state.prefs.folders, dest]
+    save('prefs')
+  }
+  return result
+}
+export function moveImported(ids: string[], folder: string) {
+  const dest = folder.trim() || 'On this iPhone'
+  const next = { ...state.downloads }
+  for (const id of ids) {
+    const row = next[id]
+    if (!row?.imported) continue
+    next[id] = {
+      ...row,
+      folder: dest,
+      track: row.track ? { ...row.track, path: dest + '/' + (row.filename || row.entry.title) } : row.track,
+    }
+  }
+  state.downloads = next
+  save('downloads')
+  if (!state.prefs.folders.includes(dest)) {
+    state.prefs.folders = [...state.prefs.folders, dest]
+    save('prefs')
+  }
+}
+export type UploadResult = { uploaded: string[]; skipped: string[]; failed: { name: string; error: string }[] }
+export async function uploadImported(ids: string[], signal?: AbortSignal): Promise<UploadResult> {
+  const result: UploadResult = { uploaded: [], skipped: [], failed: [] }
+  if (!state.connected) throw Error('Connect to Soundkeep to upload.')
+  for (const id of ids) {
+    signal?.throwIfAborted()
+    const row = state.downloads[id]
+    if (!row?.imported) continue
+    const name = row.filename || row.entry.title
+    try {
+      if (onServer(id)) {
+        result.skipped.push(name)
+        continue
+      }
+      const blob = await read(row)
+      const path = 'iPhone/' + (row.folder && row.folder !== 'On this iPhone' ? row.folder + '/' : '') + name
+      const params = { hash: id, path, total: blob.size, keep: true }
+      let offset = (await (await request('uploads', params)).json()).offset as number
+      if (offset >= blob.size) {
+        result.skipped.push(name)
+        continue
+      }
+      while (offset < blob.size) {
+        signal?.throwIfAborted()
+        const chunk = blob.slice(offset, offset + 2 * 1024 * 1024)
+        const res = await fetch(
+          '/api/v1/uploads?' +
+            new URLSearchParams({
+              hash: id,
+              path,
+              total: String(blob.size),
+              offset: String(offset),
+              keep: '1',
+            }),
+          { method: 'PUT', headers: { 'X-Soundkeep': '1' }, body: chunk, signal },
+        )
+        if (!res.ok) throw Error((await res.json().catch(() => null))?.error || 'Upload failed')
+        const next = (await res.json()).offset as number
+        if (next <= offset) throw Error('Upload stalled')
+        offset = next
+      }
+      result.uploaded.push(name)
+    } catch (err) {
+      if ((err as Error).name === 'AbortError') throw err
+      result.failed.push({ name, error: (err as Error).message || 'Upload failed' })
+    }
+  }
+  if (result.uploaded.length) await check()
+  return result
 }
 export function retry() {
   failed.clear()

@@ -158,6 +158,44 @@ test('resumable upload verifies bytes and serves seekable ranges', async (t) => 
     (await fetch(media, { headers: { range: 'bytes=-12' } })).headers.get('Content-Length'),
     '12',
   )
+  const open = await fetch(media, { headers: { range: 'bytes=2-' } })
+  assert.equal(open.status, 206)
+  assert.equal(open.headers.get('Content-Range'), 'bytes 2-' + (audio.length - 1) + '/' + audio.length)
+  assert.equal((await open.arrayBuffer()).byteLength, audio.length - 2)
+  const back = await fetch(media, { headers: { range: 'bytes=0-3' } })
+  assert.equal(await back.text(), 'RIFF')
+})
+test('mobile uploads skip known hashes and refuse path collisions', async (t) => {
+  const f = await fixture()
+  t.after(f.close)
+  const audio = silence(1)
+  const other = silence(2)
+  const first = { path: 'iPhone/Quiet.wav', hash: hash(audio), total: audio.length, keep: true }
+  assert.equal((await f.api('uploads', first)).status, 200)
+  const put = await fetch(
+    f.url + '/api/v1/uploads?' + new URLSearchParams({ ...first, offset: 0, keep: '1' }),
+    { method: 'PUT', headers: { 'X-Soundkeep': '1' }, body: audio },
+  )
+  assert.equal(put.status, 200)
+  const again = await (await f.api('uploads', first)).json()
+  assert.equal(again.existing, true)
+  assert.equal(again.offset, audio.length)
+  const clash = {
+    path: 'iPhone/Quiet.wav',
+    hash: hash(other),
+    total: other.length,
+    keep: true,
+  }
+  assert.equal((await f.api('uploads', clash)).status, 409)
+  const desktop = { path: 'iPhone/Quiet.wav', hash: hash(other), total: other.length }
+  assert.equal((await f.api('uploads', desktop)).status, 200)
+  const overwrite = await fetch(
+    f.url + '/api/v1/uploads?' + new URLSearchParams({ ...desktop, offset: 0 }),
+    { method: 'PUT', headers: { 'X-Soundkeep': '1' }, body: other },
+  )
+  assert.equal(overwrite.status, 200)
+  const tracks = await (await f.api('library')).json()
+  assert.equal(tracks.find((t) => t.path === 'Uploads/iPhone/Quiet.wav')?.hash, hash(other))
 })
 test('server library scans in place, ignores links and removes stale entries', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'soundkeep-files-'))
@@ -166,7 +204,12 @@ test('server library scans in place, ignores links and removes stale entries', a
   await mkdir(root)
   const track = join(root, 'One.wav')
   await writeFile(track, bytes)
-  await symlink(track, join(root, 'Duplicate.wav'))
+  try {
+    await symlink(track, join(root, 'Duplicate.wav'))
+  } catch (err) {
+    if (err.code === 'EPERM') return
+    throw err
+  }
   const { db } = openStore(':memory:')
   const music = await library(db, join(dir, 'uploads'), [root])
   t.after(async () => {

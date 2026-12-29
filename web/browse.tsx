@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   Music2,
   Folder,
@@ -26,6 +26,9 @@ import {
   episodeId,
   get,
   groups,
+  localEntry,
+  localLibrary,
+  onServer,
   progress,
   save,
   show,
@@ -34,10 +37,23 @@ import {
   trackEntry,
   type Show,
   type Entry,
+  type Track,
 } from './data'
-import { amount, Art, Filter, Hero, Row, Tabs, bytes, favorite, useSheet } from './common'
+import {
+  amount,
+  Art,
+  Filter,
+  Hero,
+  Row,
+  Tabs,
+  bytes,
+  favorite,
+  useHoldDrag,
+  useSheet,
+  type DropHit,
+} from './common'
 import { matches, refresh, search, searchApple } from './podcasts'
-import { download, retry } from './downloads'
+import { download, importMusic, moveImported, retry, uploadImported } from './downloads'
 import { enqueue, playQueue, removeRow } from './player'
 
 function ShowMenu({ s }: { s: Show }) {
@@ -238,10 +254,12 @@ export function Podcasts() {
     [results, R] = useState<Show[] | null>(null)
   const [busy, B] = useState(false),
     [multi, M] = useState(false),
-    [picks, P] = useState<string[]>([])
+    [picks, P] = useState<string[]>([]),
+    [failed, Fail] = useState(false)
   const fav = all<Show>('fav'),
     s = selected && (get<Show>('fav:' + selected.feed_url) || selected)
   const [limit, L] = useState(60)
+  const opening = useRef(0)
   useEffect(() => {
     const home = () => {
       choose(null)
@@ -251,24 +269,36 @@ export function Podcasts() {
     window.addEventListener('podcasts-home', home)
     return () => window.removeEventListener('podcasts-home', home)
   }, [])
-  async function open(show: Show, older = false) {
-    navigate('Podcasts', show.feed_url)
-    choose(show)
-    F('')
-    M(false)
-    P([])
-    L(60)
+  async function open(show: Show, older = false, force = false) {
+    const cached = get<Show>('fav:' + show.feed_url) || get<Show>('show:' + show.feed_url) || show
+    const ticket = ++opening.current
+    navigate('Podcasts', cached.feed_url)
+    choose(cached)
+    if (!older) {
+      F('')
+      M(false)
+      P([])
+      L(60)
+    }
+    Fail(false)
     B(true)
-    window.scrollTo(0, 0)
+    if (!older) window.scrollTo(0, 0)
     try {
-      const fresh = await refresh(show, older)
-      choose((curr) => (curr?.feed_url === show.feed_url ? fresh : curr))
+      const fresh = await refresh(cached, older, force || older)
+      if (ticket !== opening.current) return
+      choose((curr) => (curr?.feed_url === cached.feed_url ? fresh : curr))
     } catch (err) {
-      toast(show.episodes.length ? 'Showing saved episodes' : err)
+      if (ticket !== opening.current) return
+      Fail(!cached.episodes.length)
+      toast(cached.episodes.length ? 'Showing saved episodes' : err)
     } finally {
-      B(false)
+      if (ticket === opening.current) B(false)
     }
   }
+  useEffect(() => {
+    const current = state.prefs.selected && (show(state.prefs.selected) || selected)
+    if (current) open(current)
+  }, [])
   async function find() {
     const term = q.trim()
     if (!term) return R(null)
@@ -303,7 +333,7 @@ export function Podcasts() {
     }
   }
   if (s) {
-    const list = s.episodes.filter((e) => matches(e.title, filter))
+    const list = filter.trim() ? s.episodes.filter((e) => matches(e.title, filter)) : s.episodes
     const selected = list.filter((e) => picks.includes(e.guid))
     return (
       <>
@@ -317,7 +347,7 @@ export function Podcasts() {
             <ChevronLeft />
             Podcasts
           </button>
-          <button aria-label="Refresh show" disabled={busy} onClick={() => open(s)}>
+          <button aria-label="Refresh show" disabled={busy} onClick={() => open(s, false, true)}>
             <RefreshCw className={busy ? 'spin' : ''} size={19} />
           </button>
         </div>
@@ -326,6 +356,12 @@ export function Podcasts() {
           <div>
             <h2>{s.title}</h2>
             <p>{s.author}</p>
+            {busy && <small>{s.episodes.length ? 'Refreshing…' : 'Loading episodes…'}</small>}
+            {failed && !s.episodes.length && (
+              <button className="sub" onClick={() => open(s, false, true)}>
+                Retry
+              </button>
+            )}
             <button
               className="sub"
               aria-pressed={!!get('fav:' + s.feed_url)}
@@ -397,7 +433,7 @@ export function Podcasts() {
         <button
           className="sub wide"
           disabled={busy}
-          onClick={() => (limit < list.length ? L(limit + 60) : open(s, true))}
+          onClick={() => (limit < list.length ? L(limit + 60) : open(s, true, true))}
         >
           {busy ? 'Loading…' : limit < list.length ? 'Show more' : 'Load older episodes'}
         </button>
@@ -544,7 +580,7 @@ export function Queue() {
           onClick={() => {
             const name = prompt('Save playlist as')?.trim()
             if (name) {
-              if (p.queue.every((t) => !t.episode && /^[a-f0-9]{64}$/.test(t.id))) {
+              if (p.queue.every((t) => !t.episode && /^[a-f0-9]{64}$/.test(t.id) && onServer(t.id))) {
                 const id = uid()
                 edit({
                   ['playlist:' + id]: {
@@ -600,18 +636,79 @@ function shuffle<T>(list: T[]) {
   }
   return a
 }
+function musicEntry(t: Track): Entry {
+  const local = state.downloads[t.hash]
+  if (local?.imported && !onServer(t.hash)) return localEntry(local)
+  return trackEntry(state.library.find((row) => row.hash === t.hash) || t)
+}
+function ImportMusic({ folder }: { folder: string }) {
+  const input = useRef<HTMLInputElement>(null),
+    sheet = useSheet()
+  const [dest, D] = useState(folder.replace(/\/$/, '') || 'On this iPhone')
+  return (
+    <>
+      <h2>Add from Files</h2>
+      <p>
+        Soundkeep copies the selected songs into this app so they play offline. The originals stay in
+        Files until you delete them yourself. Keep a backup: iOS can reclaim app storage.
+      </p>
+      <label>
+        Destination folder
+        <input value={dest} onChange={(e) => D(e.target.value)} />
+      </label>
+      <input
+        ref={input}
+        type="file"
+        hidden
+        multiple
+        accept="audio/*,.mp3,.m4a,.aac,.wav,.flac,.ogg,.opus"
+        onChange={async (event) => {
+          const files = [...(event.target.files || [])]
+          event.target.value = ''
+          if (!files.length) return
+          const abort = new AbortController()
+          toast('Copying ' + files.length + ' files…')
+          try {
+            const result = await importMusic(files, dest, abort.signal, (done, total, name) =>
+              toast(name ? 'Copying ' + (done + 1) + ' of ' + total + ' · ' + name : 'Finishing…'),
+            )
+            sheet(null)
+            toast(
+              'Imported ' +
+                result.imported.length +
+                (result.skipped.length ? ', skipped ' + result.skipped.length + ' duplicates' : '') +
+                (result.failed.length ? ', failed ' + result.failed.length : '') +
+                (result.imported.length
+                  ? '. Verified copies are in Soundkeep. Delete originals in Files only after you confirm playback.'
+                  : ''),
+            )
+          } catch (err) {
+            toast(err)
+          }
+        }}
+      />
+      <button className="primary" onClick={() => input.current?.click()}>
+        Choose files
+      </button>
+    </>
+  )
+}
 export function Library() {
   const tab = state.prefs.section,
     T = (v: string) => navigate('Library', v)
   const [folder, F] = useState(''),
     [q, Q] = useState(''),
-    [limit, L] = useState(100)
+    [limit, L] = useState(100),
+    [select, S] = useState(false),
+    [picks, P] = useState<string[]>([])
+  const local = localLibrary()
+  const catalog = [...state.library, ...local]
   const p = state.prefs,
-    list = state.library.filter(
+    list = catalog.filter(
       (t) => t.path.startsWith(folder) && matches([t.path, t.title, t.artist, t.album].join(' '), q),
     )
   const downloads = Object.values(state.downloads),
-    entries = list.map(trackEntry)
+    entries = list.map(musicEntry)
   const folders = [
     ...new Set(
       list
@@ -622,6 +719,23 @@ export function Library() {
   ]
   const visible = list.filter((t) => q || !t.path.slice(folder.length).includes('/'))
   const sheet = useSheet()
+  const localHere = visible.filter((t) => state.downloads[t.hash]?.imported)
+  function dropMusic(ids: string[], hit: DropHit | null) {
+    const moving = ids.filter((id) => state.downloads[id]?.imported)
+    if (!moving.length || !hit) return
+    if (hit.kind === 'folder') {
+      moveImported(moving, (folder + hit.id).replace(/\/$/, ''))
+      toast('Moved to ' + hit.id)
+      return
+    }
+    if (hit.kind !== 'track' || moving.includes(hit.id)) return
+    const name = prompt('Folder name')?.trim()
+    if (!name) return
+    const dest = (folder || '') + name
+    moveImported([...moving, hit.id].filter((id) => state.downloads[id]?.imported), dest)
+    toast('Created ' + name)
+  }
+  const over = useHoldDrag(tab === 'Music' && !select, dropMusic, picks)
   return (
     <>
       <Hero
@@ -633,6 +747,76 @@ export function Library() {
       {tab === 'Music' && (
         <>
           <Filter placeholder="Find music or folders" value={q} onChange={Q} />
+          <div className="flex">
+            <button className="action accent" onClick={() => sheet(<ImportMusic folder={folder} />)}>
+              Add from Files
+            </button>
+            <button
+              className="accent right"
+              onClick={() => {
+                S(!select)
+                P([])
+              }}
+            >
+              {select ? 'Done' : 'Select'}
+            </button>
+          </div>
+          {select && (
+            <div className="flex sticky">
+              <button onClick={() => P(picks.length ? [] : localHere.map((t) => t.hash))}>
+                {picks.length ? 'Clear' : 'Select all'}
+              </button>
+              <button
+                className="sub"
+                disabled={!picks.length}
+                onClick={() => {
+                  const name = prompt('Move to folder', folder.replace(/\/$/, '') || 'On this iPhone')?.trim()
+                  if (name) {
+                    moveImported(picks, name)
+                    P([])
+                    S(false)
+                  }
+                }}
+              >
+                Move to
+              </button>
+              <button
+                className="sub"
+                disabled={!picks.length || !state.connected}
+                onClick={async () => {
+                  try {
+                    const result = await uploadImported(picks)
+                    toast(
+                      'Uploaded ' +
+                        result.uploaded.length +
+                        (result.skipped.length ? ', already on server ' + result.skipped.length : '') +
+                        (result.failed.length ? ', failed ' + result.failed.length : ''),
+                    )
+                    P([])
+                  } catch (err) {
+                    toast(err)
+                  }
+                }}
+              >
+                Upload to server
+              </button>
+              <button
+                className="sub"
+                onClick={() => {
+                  const name = prompt('New folder name')?.trim()
+                  if (!name) return
+                  if (picks.length) moveImported(picks, (folder || '') + name)
+                  else {
+                    state.prefs.folders = [...new Set([...state.prefs.folders, (folder || '') + name])]
+                    save('prefs')
+                  }
+                  P([])
+                }}
+              >
+                New folder
+              </button>
+            </div>
+          )}
           <div className="flex">
             {folder ? (
               <button
@@ -651,7 +835,7 @@ export function Library() {
                 {folder.split('/').at(-2)}
               </button>
             ) : (
-              <h2>Server music</h2>
+              <h2>Music</h2>
             )}
             {!!entries.length && (
               <button
@@ -739,10 +923,14 @@ export function Library() {
             )}
           </div>
           {!q &&
-            folders.map((f) => (
+            [...folders, ...(!folder ? state.prefs.folders.filter((f) => !f.includes('/')) : [])]
+              .filter((f, i, all) => all.indexOf(f) === i)
+              .map((f) => (
               <button
                 key={f}
-                className="action"
+                className={'action' + (over === 'folder:' + f ? ' dropok' : '')}
+                data-drop="folder"
+                data-drop-id={f}
                 onClick={() => {
                   F(folder + f + '/')
                   L(100)
@@ -753,13 +941,31 @@ export function Library() {
                 <ChevronRight className="right" />
               </button>
             ))}
-          {visible.slice(0, limit).map((t, i) => (
-            <Row
-              key={t.path}
-              entry={trackEntry(t)}
-              onPlay={() => playQueue(visible.map(trackEntry), i)}
-            />
-          ))}
+          {visible.slice(0, limit).map((t, i) => {
+            const localTrack = !!state.downloads[t.hash]?.imported
+            const checked = picks.includes(t.hash)
+            return (
+              <div
+                key={t.path}
+                className={over === 'track:' + t.hash ? 'dropok' : ''}
+                data-hold={localTrack ? t.hash : undefined}
+                data-drop={localTrack ? 'track' : undefined}
+                data-drop-id={localTrack ? t.hash : undefined}
+              >
+                <Row
+                  entry={musicEntry(t)}
+                  extra={localTrack ? 'On this iPhone' : undefined}
+                  select={
+                    select && localTrack
+                      ? () => P(checked ? picks.filter((id) => id !== t.hash) : [...picks, t.hash])
+                      : undefined
+                  }
+                  checked={checked}
+                  onPlay={() => playQueue(visible.map(musicEntry), i)}
+                />
+              </div>
+            )
+          })}
           {visible.length > limit && <button onClick={() => L(limit + 100)}>Show more</button>}
           {!list.length && (
             <div className="empty">
@@ -768,7 +974,7 @@ export function Library() {
               <p>
                 {q
                   ? 'Try another title.'
-                  : 'In the desktop app, open Library → Folders → Upload to server.'}
+                  : 'Add songs from Files to keep them on this iPhone, or upload a folder from the desktop app.'}
               </p>
             </div>
           )}
@@ -932,7 +1138,10 @@ function SyncedPlaylists() {
                     </button>
                     <button
                       className="action"
-                      disabled={!state.prefs.queue.length || state.prefs.queue.some((e) => e.episode)}
+                      disabled={
+                        !state.prefs.queue.length ||
+                        state.prefs.queue.some((e) => e.episode || !onServer(e.id))
+                      }
                       onClick={() => {
                         if (confirm('Replace all tracks with this queue?'))
                           saveList(
