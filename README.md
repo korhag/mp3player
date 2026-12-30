@@ -6,8 +6,9 @@ Soundkeep is a music and podcast player for [desktop](#desktop-installation) and
 
 1. Connect the iPhone to Tailscale using the same account as the private Soundkeep server. Open the server's HTTPS link in Safari on iOS 17 or later.
 2. Tap **Share → Add to Home Screen**, enable **Open as Web App** if offered, then tap **Add**. Launch Soundkeep **from its new icon** while connected. Tap the version at the top and wait for **Ready offline**. Safari and the installed app can have separate storage.
-3. On the updated desktop app, enter the same link in **Settings → Server** and choose **Connect**. This view also shows a QR code and **Copy link**. Choose **Share Podcast Index credentials** if your desktop already has them.
-4. In the installed app open **Settings → Podcast Index**. Enter the eight-digit code within five minutes or enter your key and secret directly. The code works once. The phone keeps credentials in local encrypted storage. Use **Forget credentials** to clear them.
+3. If an older Soundkeep icon is already on the Home Screen, keep it until the new install works. Open the server link in Safari, reload twice, and confirm `/manifest.webmanifest` contains `"id": "soundkeep"`. Add Soundkeep to the Home Screen again and open that new icon. Downloads and phone-only music stay with the icon that saved them, so copy or re-download anything you still need before you delete the old icon.
+4. On the updated desktop app, enter the same link in **Settings → Server** and choose **Connect**. This view also shows a QR code and **Copy link**. Choose **Share Podcast Index credentials** if your desktop already has them.
+5. In the installed app open **Settings → Podcast Index**. Enter the eight-digit code within five minutes or enter your key and secret directly. The code works once. The phone keeps credentials in local encrypted storage. Use **Forget credentials** to clear them.
 
 ### Listening and syncing
 
@@ -48,18 +49,18 @@ To test a development checkout, use `npm ci`, `npm run build` and `npm test`. Th
 
 Browser tests cannot prove iOS background audio. On the installed Home Screen app:
 
-1. Note the iOS version and the version at the top of Soundkeep. Stream a podcast, lock the iPhone and pause mid-sentence. After two seconds press Play once. Listen for the next words while the phone stays locked. Repeat after 15–30 seconds. If the screen goes dark, wake it without unlocking and check whether the controls disappeared before or after Play.
-2. Repeat with a downloaded episode offline, with AirPods and from Control Center. Check skip and rewind. Pause, switch apps and return to Soundkeep. It should stay paused. Also let one episode finish with another queued and listen for the next one.
+1. Note the iOS version and the version at the top of Soundkeep. After adding the new Home Screen icon, play an episode and tap its title on the Lock Screen and in Control Center. iOS should open Soundkeep. Then pause from the Lock Screen, wait 30 seconds, and press Play. Repeat after 5 minutes and after 30 minutes. Also stream a podcast, lock the iPhone and pause mid-sentence. After two seconds press Play once. Listen for the next words while the phone stays locked. Repeat after 15–30 seconds. If the screen goes dark, wake it without unlocking and check whether the controls disappeared before or after Play.
+2. Repeat with a downloaded episode offline, with AirPods and from Control Center. Check skip and rewind. Pause, switch apps and return to Soundkeep. It should stay paused. Also let one episode finish with another queued and listen for the next one. Start another audio app and confirm Soundkeep stays quiet.
 3. For silence, open Soundkeep from its icon and check **Settings → Playback events** before pressing Play again. Record whether sound returned when the app opened. Separately tap the title while paused and while playing to check which app iOS opens. Keep the installed app and its local downloads intact.
 4. Scroll a long **Saved → Shows** list, dismiss the keyboard after a search, rotate the phone and minimize Now Playing. Check that the last show scrolls above the mini player, the tabs stay at the bottom and the header clears the clock.
 5. Create a list and add a show with Select or drag and drop.
 6. Choose songs with **Add from Files**, play one after an offline relaunch, then optionally upload it to the server.
 
-In the normal build, `remote-play` means Soundkeep received Play. `media-play` records a change in the audio element. If the clock stays frozen in the background, `resume-retry · reload` means Soundkeep is reloading the same audio once at the pause point. Look for `resumed` if the clock advances steadily or `resume-stalled` if Soundkeep pauses after the retry. Only listening confirms audible output.
+In the normal build, `remote-play` means Soundkeep received Play. `media-play` records a change in the audio element. `keepalive-start` means the silent loop is holding the audio session, including through a Lock Screen pause. `keepalive-stop` means that loop ended after an in-app pause, the end of the queue, or two hours paused. `keepalive-lost` means iOS or another app stopped the loop. If the clock stays frozen in the background, `resume-retry` means Soundkeep paused and tried Play once more at the pause point. Look for `resumed` if the clock advances steadily or `resume-stalled` if Soundkeep pauses after the retry. Only listening confirms audible output.
 
 If you see `pagehide` followed by a new `launch`, compare the two positions. Soundkeep should reopen paused near the last saved second. These events indicate a new page load but cannot tell which app iOS opened from the Lock Screen. For a natural end, look for `ended` followed by `queue-next` or `queue-end`.
 
-For a comparison build in a test checkout, set `VITE_TEST_NATIVE_CONTROLS=1` for both `npm run build` and `node test/player.mjs`. This leaves Play and Pause to the browser and keeps the other controls and metadata. Expect media element events without `remote-play` or `remote-pause`. Repeat the same iPhone checks with the same source. Unset the variable and rebuild for the normal Soundkeep controls.
+For a comparison build in a test checkout, set `VITE_TEST_NATIVE_CONTROLS=1` for both `npm run build` and `node test/player.mjs`. This leaves Play and Pause to the browser, keeps the other controls and metadata, and turns the silent keep-alive loop off. Expect media element events without `remote-play` or `remote-pause`. Repeat the same iPhone checks with the same source. Unset the variable and rebuild for the normal Soundkeep controls.
 
 ## Desktop installation
 

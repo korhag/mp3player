@@ -62,7 +62,8 @@ self.addEventListener('fetch', (e) => {
     url.origin !== self.location.origin ||
     e.request.method !== 'GET' ||
     url.pathname.startsWith('/api/') ||
-    url.pathname.startsWith('/release/')
+    url.pathname.startsWith('/release/') ||
+    url.pathname === '/manifest.webmanifest'
   )
     return
   e.respondWith(

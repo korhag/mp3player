@@ -7,6 +7,26 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-30
+
+### Added
+
+- After a Lock Screen or Control Center pause, Soundkeep keeps a silent audio loop running so Play can resume without reopening the app. The loop stops after an in-app pause, at the end of the queue, or after two hours paused.
+
+### Changed
+
+- Background Play no longer reloads the episode when the clock stays frozen. Soundkeep still checks that playback actually advances and retries once from the pause point.
+
+## [0.8.2] - 2026-12-30
+
+### Changed
+
+- The Home Screen install identity is now the name `soundkeep` instead of `/`. iOS reads that identity when you add the app, so an existing icon keeps the old identity until you add Soundkeep again. Keep the old icon until the new one works, because downloads and phone-only music stay with the icon that saved them.
+
+### Fixed
+
+- Safari now reads the current web app manifest instead of a pinned older copy, so a new Home Screen install can pick up the updated identity.
+
 ## [0.8.1] - 2026-12-30
 
 ### Fixed

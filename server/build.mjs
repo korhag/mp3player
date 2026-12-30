@@ -1,5 +1,6 @@
 import { build } from 'vite'
 import sharp from 'sharp'
+import { silenceWav } from '../web/silence.js'
 import { createHash } from 'node:crypto'
 import { mkdir, readFile, writeFile, readdir, rename, rm, mkdtemp, copyFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
@@ -46,7 +47,10 @@ await sharp('assets/branding/logo.png').trim().resize({ width: 480 }).png().toFi
 await put(
   'manifest.webmanifest',
   JSON.stringify({
-    id: '/',
+    // A bare name, without a leading slash. On iOS 18.7 and 27.2 a path-form
+    // id still let the Lock Screen open a different Home Screen web app.
+    // https://bugs.webkit.org/show_bug.cgi?id=267810
+    id: 'soundkeep',
     name: 'Soundkeep',
     short_name: 'Soundkeep',
     start_url: '/',
@@ -62,6 +66,9 @@ await put(
   }),
 )
 await copyFile('web/sw.js', join(dir, 'sw.js'))
+// WebKit on this desktop build rejects blob WAV, and the installed app needs
+// the silent loop available offline. Keep the file inside the pinned release.
+await writeFile(join(dir, 'silence.wav'), silenceWav(1))
 const files = (await readdir(dir, { recursive: true, withFileTypes: true }))
   .filter((f) => f.isFile())
   .map((f) => join(f.parentPath, f.name).slice(dir.length).replaceAll('\\', '/'))

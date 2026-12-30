@@ -46,11 +46,7 @@ const visibility = (hidden) =>
     document.dispatchEvent(new Event('visibilitychange'))
   }, hidden)
 const retries = async () => (await events()).filter((e) => e.kind === 'resume-retry')
-const setSession = (state) =>
-  page.evaluate((state) => {
-    navigator.audioSession.state = state
-    navigator.audioSession.dispatchEvent(new Event('statechange'))
-  }, state)
+const keepAlivePaused = () => audio.evaluate((a) => a.keepAlive.paused)
 
 async function seed() {
   const bytes = silence()
@@ -132,64 +128,56 @@ async function checkWaiting() {
   assert((await position()) < before + 1.5)
 }
 
-async function checkBackgroundFreeze(pauseAgain = false) {
-  // A real play() resolves, but the clock never advances and seeking on the
-  // same loaded resource has no effect. Only reloading the resource frees it.
+async function checkKeepAlive() {
+  if (systemControls) {
+    assert(await keepAlivePaused())
+    return
+  }
+  await button('Pause').waitFor()
+  assert.equal(await page.locator('audio').count(), 1)
+  assert(!(await keepAlivePaused()), 'The silent loop should run during playback')
+  assert.equal(
+    await audio.evaluate((a) => a.keepAlive.muted || a.keepAlive.volume === 0 || a.keepAlive.loop !== true),
+    false,
+  )
+
   await visibility(true)
   await remote('pause')
   await button('Play').waitFor()
-  const before = await audio.evaluate((a, pauseAgain) => {
-    const t = a.currentTime
-    delete navigator.audioSession.state
-    window.reloads = 0
-    Object.defineProperty(a, 'currentTime', { configurable: true, get: () => t, set: () => {} })
-    a.load = () => {
-      window.reloads++
-      delete a.currentTime
-      if (pauseAgain) {
-        // A second Pause arrives during the reload. WebKit can then finish
-        // the initial seek at zero after reporting the expected offset.
-        a.addEventListener('play', () => {
-          if (window.handlers.pause) window.handlers.pause({ action: 'pause' })
-          else a.pause()
-        }, { once: true })
-        a.addEventListener('seeked', () => {
-          Object.defineProperty(a, 'currentTime', {
-            configurable: true,
-            get: () => 0.01,
-            set: (target) => {
-              delete a.currentTime
-              a.currentTime = target
-              window.corrected = true
-            },
-          })
-        }, { capture: true, once: true })
-      }
-      HTMLMediaElement.prototype.load.call(a)
-    }
-    return { t, src: a.src }
-  }, pauseAgain)
+  assert(!(await keepAlivePaused()), 'A hidden pause should keep the silent loop')
+  await waitForEvent('keepalive-start')
+
+  await audio.evaluate((a) => a.keepAlive.pause())
+  await waitForEvent('keepalive-lost')
+  await page.waitForTimeout(200)
+  assert(await keepAlivePaused(), 'An outside stop must not restart the silent loop')
+
+  await visibility(false)
   await remote('play')
-  await page.waitForFunction(() => window.reloads === 1)
-  if (pauseAgain) {
-    await page.waitForFunction(() => window.corrected && !document.querySelector('audio').seeking)
-    await button('Play').waitFor()
-    assert(await audio.evaluate((a) => a.paused))
-    assert(Math.abs((await position()) - before.t) < 0.15)
-    await visibility(false)
-    await click('Play')
-  }
-  await advancing(before.t + 0.6)
-  const after = await position()
-  assert(after < before.t + 2, 'The recovery should preserve the original pause point')
-  assert.equal(await audio.evaluate((a) => a.src), before.src)
-  assert.match((await retries()).at(-1).detail, /reload.*hidden/)
-  await page.waitForFunction(() => {
-    const log = JSON.parse(localStorage.getItem('soundkeep-playback'))
-    return log.findLastIndex((e) => e.kind === 'resumed') > log.findLastIndex((e) => e.kind === 'resume-retry')
-  })
-  assert.equal(await page.evaluate(() => window.reloads), 1)
-  if (!pauseAgain) await visibility(false)
+  await button('Pause').waitFor()
+  await click('Pause')
+  await button('Play').waitFor()
+  assert(await keepAlivePaused(), 'An in-app pause should stop the silent loop')
+  await waitForEvent('keepalive-stop')
+
+  await click('Play')
+  await button('Pause').waitFor()
+  await page.clock.install()
+  await visibility(true)
+  await remote('pause')
+  await button('Play').waitFor()
+  assert(!(await keepAlivePaused()))
+  const stops = (await events()).filter((e) => e.kind === 'keepalive-stop').length
+  await page.clock.fastForward(2 * 60 * 60 * 1000)
+  await page.waitForFunction(
+    (n) => JSON.parse(localStorage.getItem('soundkeep-playback')).filter((e) => e.kind === 'keepalive-stop').length > n,
+    stops,
+  )
+  assert(await keepAlivePaused(), 'The silent loop should stop after two hours paused')
+  await page.clock.resume()
+  await visibility(false)
+  await click('Play')
+  await button('Pause').waitFor()
 }
 
 async function checkInterruptedSave() {
@@ -251,8 +239,10 @@ async function checkEventsAndQueue() {
   await advancing(saved)
   assert((await position()) < saved + 1.5)
   await checkWaiting()
-  await checkBackgroundFreeze()
-  await checkBackgroundFreeze(true)
+  await page.waitForFunction(() => {
+    const log = JSON.parse(localStorage.getItem('soundkeep-playback'))
+    return log.findLastIndex((e) => e.kind === 'resumed') > log.findLastIndex((e) => e.kind === 'resume-retry')
+  })
   await checkInterruptedSave()
 
   // End an episode while hidden. The next entry should use the same element
@@ -288,6 +278,9 @@ async function checkEventsAndQueue() {
   await page.reload()
   await button('Play').waitFor()
   assert.match((await events()).findLast((e) => e.kind === 'launch').detail, / · 0\.00s · /)
+  await click('Play')
+  await advancing(0)
+  await checkKeepAlive()
 }
 
 try {
@@ -373,31 +366,28 @@ try {
   assert.equal((await retries()).length, 1)
   assert((await position()) < stalled + 1)
 
-  // A clock can move even though the previously active audio session is silent.
+  // Freeze the clock so recovery retries once and then stops at the pause point.
   await remote('pause')
   await button('Play').waitFor()
-  await setSession('inactive')
-  const silent = await position()
-  await remote('play')
-  await page.waitForFunction(() =>
-    JSON.parse(localStorage.getItem('soundkeep-playback')).filter((e) => e.kind === 'resume-retry').length === 2,
-  )
-  await setSession('active')
-  await advancing(silent)
-  assert((await position()) < silent + 1)
-  await remote('pause')
-  await button('Play').waitFor()
-
-  // Keep the output inactive to check that a recovery cannot loop, drift
-  // past the unheard words, or supersede a later command.
-  await setSession('inactive')
-  const before = await position()
-  const lastRetry = (await retries()).at(-1).t
+  const before = await audio.evaluate((a) => {
+    const time = a.currentTime
+    Object.defineProperty(a, 'currentTime', {
+      configurable: true,
+      get: () => time,
+      set: () => {},
+    })
+    return time
+  })
+  const lastRetry = (await retries()).at(-1)?.t || 0
   await remote('play')
   await button('Resume').waitFor()
+  await waitForEvent('resume-stalled')
   assert.equal((await retries()).filter((e) => e.t > lastRetry).length, 1)
   assert(Math.abs((await position()) - before) < 0.1)
   const last = (await retries()).at(-1).t
+  await audio.evaluate((a) => {
+    delete a.currentTime
+  })
   await remote('play')
   await remote('seekto', 12)
   await advancing(12)
@@ -410,7 +400,6 @@ try {
   await page.waitForTimeout(1700)
   assert(await audio.evaluate((a) => a.paused))
   assert(!(await retries()).some((e) => e.t > last))
-  await setSession('active')
 
   await click('Shows')
   await page.evaluate(() => {
