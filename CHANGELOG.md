@@ -7,6 +7,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.8.4] - 2026-12-30
+
+### Fixed
+
+- After a Lock Screen pause, Soundkeep keeps a quiet audio signal running so Play can resume without reopening the app. The previous silent loop stopped as soon as the app left the screen.
+- A resume that is still moving is no longer treated as a stall, so the progress bar does not jump back to the pause point.
+
 ## [0.8.3] - 2026-12-30
 
 ### Added

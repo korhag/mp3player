@@ -46,7 +46,7 @@ const visibility = (hidden) =>
     document.dispatchEvent(new Event('visibilitychange'))
   }, hidden)
 const retries = async () => (await events()).filter((e) => e.kind === 'resume-retry')
-const keepAlivePaused = () => audio.evaluate((a) => a.keepAlive.paused)
+const keepAliveRunning = () => audio.evaluate((a) => a.keepAlive?.state === 'running')
 
 async function seed() {
   const bytes = silence()
@@ -130,34 +130,38 @@ async function checkWaiting() {
 
 async function checkKeepAlive() {
   if (systemControls) {
-    assert(await keepAlivePaused())
+    assert(!(await keepAliveRunning()))
     return
   }
+  // This desktop WebKit build has no AudioContext, so the quiet signal cannot start.
+  if (!(await page.evaluate(() => typeof AudioContext === 'function' || typeof webkitAudioContext === 'function')))
+    return
   await button('Pause').waitFor()
   assert.equal(await page.locator('audio').count(), 1)
-  assert(!(await keepAlivePaused()), 'The silent loop should run during playback')
+  assert(await keepAliveRunning(), 'The quiet signal should run during playback')
   assert.equal(
-    await audio.evaluate((a) => a.keepAlive.muted || a.keepAlive.volume === 0 || a.keepAlive.loop !== true),
+    await audio.evaluate((a) => !a.keepAlive || a.keepAlive.state !== 'running'),
     false,
   )
 
   await visibility(true)
   await remote('pause')
   await button('Play').waitFor()
-  assert(!(await keepAlivePaused()), 'A hidden pause should keep the silent loop')
+  assert(await keepAliveRunning(), 'A hidden pause should keep the quiet signal')
   await waitForEvent('keepalive-start')
+  assert((await events()).some((e) => e.detail.includes('running')), 'Events should record the keep-alive state')
 
-  await audio.evaluate((a) => a.keepAlive.pause())
+  await audio.evaluate((a) => a.keepAlive.suspend())
   await waitForEvent('keepalive-lost')
   await page.waitForTimeout(200)
-  assert(await keepAlivePaused(), 'An outside stop must not restart the silent loop')
+  assert(!(await keepAliveRunning()), 'An outside stop must not restart the quiet signal')
 
   await visibility(false)
   await remote('play')
   await button('Pause').waitFor()
   await click('Pause')
   await button('Play').waitFor()
-  assert(await keepAlivePaused(), 'An in-app pause should stop the silent loop')
+  assert(!(await keepAliveRunning()), 'An in-app pause should stop the quiet signal')
   await waitForEvent('keepalive-stop')
 
   await click('Play')
@@ -166,14 +170,14 @@ async function checkKeepAlive() {
   await visibility(true)
   await remote('pause')
   await button('Play').waitFor()
-  assert(!(await keepAlivePaused()))
+  assert(await keepAliveRunning())
   const stops = (await events()).filter((e) => e.kind === 'keepalive-stop').length
   await page.clock.fastForward(2 * 60 * 60 * 1000)
   await page.waitForFunction(
     (n) => JSON.parse(localStorage.getItem('soundkeep-playback')).filter((e) => e.kind === 'keepalive-stop').length > n,
     stops,
   )
-  assert(await keepAlivePaused(), 'The silent loop should stop after two hours paused')
+  assert(!(await keepAliveRunning()), 'The quiet signal should stop after two hours paused')
   await page.clock.resume()
   await visibility(false)
   await click('Play')
@@ -335,6 +339,41 @@ try {
   if (systemControls) assert(!play)
   else assert.match(play.detail, /hidden/)
   assert.equal((await retries()).length, 0)
+
+  // A slow start that is still moving must not be treated as a stall.
+  await remote('pause')
+  await button('Play').waitFor()
+  const slowFrom = await audio.evaluate((a) => {
+    const time = a.currentTime
+    let clock = time
+    Object.defineProperty(a, 'currentTime', {
+      configurable: true,
+      get: () => clock,
+      set: (t) => {
+        clock = t
+      },
+    })
+    window.advanceSlowly = () => {
+      clock += 0.2
+      a.dispatchEvent(new Event('timeupdate'))
+    }
+    return time
+  })
+  const retriesBeforeSlow = (await retries()).length
+  await remote('play')
+  for (let i = 0; i < 4; i++) {
+    await page.evaluate(() => window.advanceSlowly())
+    await page.waitForTimeout(500)
+  }
+  assert.equal((await retries()).length, retriesBeforeSlow, 'A moving clock must not retry')
+  assert((await position()) > slowFrom)
+  await audio.evaluate((a) => {
+    delete a.currentTime
+  })
+  await remote('pause')
+  await button('Play').waitFor()
+  await remote('play')
+  await advancing(await position())
 
   // Simulate one short burst of progress before the clock freezes. In the
   // normal build a stale "playing" state must still accept remote Play.

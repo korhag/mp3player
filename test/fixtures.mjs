@@ -3,7 +3,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { once } from 'node:events'
 import { createServer } from '../server/server.mjs'
-import { silenceWav } from '../web/silence.js'
 
 export async function fixture(opts = {}) {
   const data = await mkdtemp(join(tmpdir(), 'soundkeep-test-'))
@@ -28,7 +27,22 @@ export async function fixture(opts = {}) {
 }
 // A PCM container full of silence exercises actual decoding without external media.
 export function silence(seconds = 45) {
-  return Buffer.from(silenceWav(seconds))
+  const samples = Math.max(1, Math.round(seconds * 8000))
+  const data = samples * 2
+  const bytes = Buffer.alloc(44 + data)
+  bytes.write('RIFF')
+  bytes.writeUInt32LE(36 + data, 4)
+  bytes.write('WAVEfmt ', 8)
+  bytes.writeUInt32LE(16, 16)
+  bytes.writeUInt16LE(1, 20)
+  bytes.writeUInt16LE(1, 22)
+  bytes.writeUInt32LE(8000, 24)
+  bytes.writeUInt32LE(16000, 28)
+  bytes.writeUInt16LE(2, 32)
+  bytes.writeUInt16LE(16, 34)
+  bytes.write('data', 36)
+  bytes.writeUInt32LE(data, 40)
+  return bytes
 }
 export const feed_url = 'https://podcast.example/feed.xml'
 export const episode = {

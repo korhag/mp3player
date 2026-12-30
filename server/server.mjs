@@ -78,7 +78,6 @@ const types = {
   '.svg': 'image/svg+xml',
   '.webmanifest': 'application/manifest+json',
   '.wasm': 'application/wasm',
-  '.wav': 'audio/wav',
 }
 
 export async function createServer({

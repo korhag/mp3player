@@ -2,13 +2,8 @@ import { useSyncExternalStore } from 'react'
 import { edit, notify, progress, save, state, toast, uid, version, type Download, type Entry } from './data'
 import { read, remove } from './downloads'
 import { recordEvent } from './playbackEvents'
-export const audio = document.createElement('audio') as HTMLAudioElement & { keepAlive: HTMLAudioElement }
+export const audio = document.createElement('audio') as HTMLAudioElement & { keepAlive?: AudioContext }
 audio.preload = 'auto'
-// Detached so WebKit does not treat this silent loop as Now Playing.
-const keepAlive = document.createElement('audio')
-keepAlive.loop = true
-keepAlive.preload = 'auto'
-audio.keepAlive = keepAlive
 export const player = {
   time: 0,
   duration: 0,
@@ -47,17 +42,23 @@ const systemControls = import.meta.env.VITE_TEST_NATIVE_CONTROLS === '1'
 const session = (navigator as Navigator & {
   audioSession?: { type: string }
 }).audioSession
-// Comparison builds leave Play and Pause to the browser and skip the silent loop.
+// Comparison builds leave Play and Pause to the browser and skip the keep-alive.
 const keepAliveEnabled = !systemControls
 const KEEP_ALIVE_PAUSE_MS = 2 * 60 * 60 * 1000
+// Quiet enough to miss, but not digital silence. WebKit treats a silent output
+// as not playing, which would let iOS suspend the app after a pause.
+const KEEP_ALIVE_LEVEL = 0.0001
+let keepAlive: AudioContext | undefined
+let keepAliveTone: ConstantSourceNode | undefined
 let keepAliveWanted = false
 let keepAliveStopping = false
-let keepAliveUrl = ''
 let keepAliveTimer = 0
+let keepAliveStarting = false
 type ResumeCheck = {
   from: number
   retried: boolean
   sample?: number
+  seen?: number
   waiting?: boolean
   bufferedEnd?: number
   timer?: number
@@ -72,35 +73,102 @@ const subscribe = (fn: () => void) => {
 }
 export const usePlayhead = () => useSyncExternalStore(subscribe, () => player.time)
 function log(kind: string, detail?: string) {
-  const parts = [detail, liveTime().toFixed(2) + 's', document.visibilityState]
+  const parts = [detail, liveTime().toFixed(2) + 's', document.visibilityState, keepAlive?.state]
   recordEvent(kind, parts.filter(Boolean).join(' · '))
+}
+function keepAliveRunning() {
+  return keepAlive?.state === 'running'
+}
+function watchKeepAlive(ctx: AudioContext) {
+  ctx.onstatechange = () => {
+    if (keepAlive !== ctx || keepAliveStopping || !keepAliveWanted || keepAliveStarting) return
+    if (ctx.state === 'running') return
+    keepAliveWanted = false
+    clearTimeout(keepAliveTimer)
+    keepAliveTimer = 0
+    log('keepalive-lost')
+  }
+}
+function discardKeepAlive() {
+  const ctx = keepAlive
+  const tone = keepAliveTone
+  keepAlive = undefined
+  keepAliveTone = undefined
+  audio.keepAlive = undefined
+  if (!ctx) return
+  ctx.onstatechange = null
+  try {
+    tone?.stop()
+  } catch {
+    // The tone may already have stopped with the context.
+  }
+  if (ctx.state !== 'closed') void ctx.close().catch(() => {})
+}
+function createKeepAlive() {
+  const Ctor =
+    window.AudioContext ||
+    (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+  if (!Ctor) return
+  const ctx = new Ctor()
+  const tone = new ConstantSourceNode(ctx, { offset: KEEP_ALIVE_LEVEL })
+  tone.connect(ctx.destination)
+  tone.start()
+  keepAlive = ctx
+  keepAliveTone = tone
+  audio.keepAlive = ctx
+  watchKeepAlive(ctx)
 }
 function startKeepAlive() {
   if (!keepAliveEnabled) return
-  if (!keepAliveUrl) {
-    keepAliveUrl = '/silence.wav'
-    keepAlive.src = keepAliveUrl
-  }
+  if (session)
+    try {
+      // Web Audio may keep running in the background only for this category.
+      if (session.type !== 'playback') session.type = 'playback'
+    } catch {
+      /* iOS selects its default audio session. */
+    }
+  const started = keepAliveWanted && keepAliveRunning()
   keepAliveWanted = true
   keepAliveStopping = false
   clearTimeout(keepAliveTimer)
   keepAliveTimer = 0
-  if (!keepAlive.paused) return
-  const started = keepAlive.play()
-  log('keepalive-start')
-  void started.catch(() => {
-    if (!keepAliveWanted) return
+  // An interrupted context often cannot be resumed. The next Play replaces it.
+  // WebKit uses "interrupted", which the standard AudioContext state type omits.
+  if (keepAlive && ((keepAlive.state as string) === 'interrupted' || keepAlive.state === 'closed'))
+    discardKeepAlive()
+  if (!keepAlive) createKeepAlive()
+  if (!keepAlive) {
     keepAliveWanted = false
     log('keepalive-lost')
-  })
+    return
+  }
+  if (keepAlive.state === 'running') {
+    if (!started) log('keepalive-start')
+    return
+  }
+  keepAliveStarting = true
+  log('keepalive-start')
+  const ctx = keepAlive
+  void ctx.resume().then(
+    () => {
+      if (keepAlive === ctx) keepAliveStarting = false
+    },
+    () => {
+      if (keepAlive === ctx) keepAliveStarting = false
+      if (!keepAliveWanted || keepAlive !== ctx) return
+      keepAliveWanted = false
+      log('keepalive-lost')
+    },
+  )
 }
 function stopKeepAlive() {
   clearTimeout(keepAliveTimer)
   keepAliveTimer = 0
-  if (!keepAliveWanted && keepAlive.paused) return
+  if (!keepAliveWanted && !keepAliveRunning()) return
   keepAliveWanted = false
   keepAliveStopping = true
-  if (!keepAlive.paused) keepAlive.pause()
+  keepAliveStarting = false
+  if (keepAlive && keepAlive.state === 'running') void keepAlive.suspend().catch(() => {})
   keepAliveStopping = false
   log('keepalive-stop')
 }
@@ -111,7 +179,7 @@ function syncKeepAlive() {
     keepAliveTimer = 0
     return
   }
-  if (document.hidden && keepAliveWanted && !keepAlive.paused) {
+  if (document.hidden && keepAliveWanted && keepAliveRunning()) {
     keepAliveTimer ||= window.setTimeout(() => stopKeepAlive(), KEEP_ALIVE_PAUSE_MS)
     return
   }
@@ -275,6 +343,15 @@ function checkResume(timeout = false) {
     check.timer ??= window.setTimeout(() => checkResume(true), waiting ? 8000 : 1500)
     return
   }
+  // A slow start can still be moving when the timer fires. Retry only once the
+  // position has stopped since the last look, otherwise the seek jumps backward.
+  const seen = check.seen ?? check.from
+  check.seen = time
+  if (!waiting && time > seen + 0.05) {
+    check.sample = time
+    check.timer = window.setTimeout(() => checkResume(true), 1500)
+    return
+  }
   check.timer = undefined
   log(check.retried ? 'resume-stalled' : 'resume-retry', waiting ? 'waiting' : 'seek')
   // Keep the original pause point if the clock moved without audible output.
@@ -380,6 +457,8 @@ function localCopy(e: Entry) {
 async function open(position?: number, continuing = false) {
   const e = current()
   if (!e) return
+  // Start inside the tap, before a download read can leave the user gesture.
+  startKeepAlive()
   const id = ++ticket
   player.duration = e.duration
   player.time = position ?? pending ?? (e.episode && !e.clip ? progress(e.url).seconds : 0)
@@ -407,6 +486,7 @@ async function open(position?: number, continuing = false) {
   if (!object && ((!e.episode && !state.connected) || !navigator.onLine)) {
     player.loading = false
     player.failed = true
+    stopKeepAlive()
     notify()
     return toast(
       e.episode
@@ -419,6 +499,7 @@ async function open(position?: number, continuing = false) {
   if (!object && !/^(https?:\/\/|\/api\/v1\/audio\/)/.test(e.url)) {
     player.loading = false
     player.failed = true
+    stopKeepAlive()
     return toast('Unsupported audio URL')
   }
   baseTime = object && local?.entry.clip ? 0 : (e.clip?.range.start_ms || 0) / 1000
@@ -616,13 +697,6 @@ export function restore() {
   player.duration = current()?.duration || 0
   log('launch', 'v' + version + (systemControls ? ' · System controls' : ' · Soundkeep controls'))
   document.body.append(audio)
-  keepAlive.addEventListener('pause', () => {
-    if (keepAliveStopping || !keepAliveWanted) return
-    keepAliveWanted = false
-    clearTimeout(keepAliveTimer)
-    keepAliveTimer = 0
-    log('keepalive-lost')
-  })
   audio.addEventListener('timeupdate', status)
   audio.addEventListener('play', () => {
     if (audio.paused || !loaded) return
