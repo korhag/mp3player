@@ -17,25 +17,24 @@ const EPISODES_URL: &str = "https://api.podcastindex.org/api/1.0/episodes/byfeed
 //          dev machine can search without writing settings.
 // ------------------------------------------------------------
 pub fn credentials(stored_key: &str, stored_secret: &str) -> Option<(String, String)> {
-    let key = std::env::var("PODCASTINDEX_API_KEY").unwrap_or_else(|_| stored_key.to_string());
-    let secret =
-        std::env::var("PODCASTINDEX_API_SECRET").unwrap_or_else(|_| stored_secret.to_string());
-    let key = key.trim().to_string();
-    let secret = secret.trim().to_string();
-    if key.is_empty() || secret.is_empty() {
-        None
-    } else {
-        Some((key, secret))
-    }
+    // Never combine one environment value with half a different stored pair.
+    environment().or_else(|| pair(stored_key, stored_secret))
+}
+
+fn pair(key: &str, secret: &str) -> Option<(String, String)> {
+    let (key, secret) = (key.trim(), secret.trim());
+    (!key.is_empty() && !secret.is_empty()).then(|| (key.to_owned(), secret.to_owned()))
+}
+
+fn environment() -> Option<(String, String)> {
+    pair(
+        &std::env::var("PODCASTINDEX_API_KEY").ok()?,
+        &std::env::var("PODCASTINDEX_API_SECRET").ok()?,
+    )
 }
 
 pub fn using_environment() -> bool {
-    std::env::var("PODCASTINDEX_API_KEY")
-        .ok()
-        .is_some_and(|value| !value.trim().is_empty())
-        && std::env::var("PODCASTINDEX_API_SECRET")
-            .ok()
-            .is_some_and(|value| !value.trim().is_empty())
+    environment().is_some()
 }
 
 // ------------------------------------------------------------
@@ -80,7 +79,11 @@ async fn signed_get(
         .map_err(|error| error.to_string())?
         .as_secs()
         .to_string();
-    let client = http_client()?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|_| "Could not open a Podcast Index connection.")?;
     client
         .get(url)
         .header("User-Agent", config::user_agent())
@@ -89,7 +92,7 @@ async fn signed_get(
         .header("Authorization", authorization(key, secret, &date))
         .send()
         .await
-        .map_err(|error| format!("Podcast Index request failed: {error}"))
+        .map_err(|_| "Could not reach Podcast Index. Check your connection and retry.".to_owned())
 }
 
 fn rejected(status: reqwest::StatusCode) -> bool {
@@ -106,13 +109,27 @@ pub async fn check_key(key: String, secret: String) -> KeyStatus {
         Ok(url) => url,
         Err(error) => return KeyStatus::Unreachable(error.to_string()),
     };
-    match signed_get(url, &key, &secret).await {
+    verify_at(url, &key, &secret).await
+}
+
+async fn verify_at(url: reqwest::Url, key: &str, secret: &str) -> KeyStatus {
+    match signed_get(url, key, secret).await {
         Ok(response) => {
             let status = response.status();
             if rejected(status) {
                 KeyStatus::Rejected
-            } else if status.is_success() {
-                KeyStatus::Valid
+            } else if status == reqwest::StatusCode::OK {
+                let data = response
+                    .json::<serde_json::Value>()
+                    .await
+                    .unwrap_or_default();
+                if (data["status"] == "true" || data["status"] == true)
+                    && data["stats"]["feedCountTotal"].is_u64()
+                {
+                    KeyStatus::Valid
+                } else {
+                    KeyStatus::Unreachable("Podcast Index did not return valid statistics.".into())
+                }
             } else {
                 KeyStatus::Unreachable(format!("Podcast Index returned {status}"))
             }
@@ -252,6 +269,51 @@ fn text_field(value: &serde_json::Value, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn verification_requires_a_signed_request_and_valid_api_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (code, body, expected) in [
+            (
+                200,
+                r#"{"status":"true","stats":{"feedCountTotal":123}}"#,
+                "valid",
+            ),
+            (401, "{}", "rejected"),
+            (403, "{}", "rejected"),
+            (
+                200,
+                r#"{"status":"false","stats":{"feedCountTotal":1}}"#,
+                "failed",
+            ),
+            (200, r#"{"status":"true"}"#, "failed"),
+            (200, "", "failed"),
+            (503, "{}", "failed"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/stats/current", listener.local_addr().unwrap());
+            let reply = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 2048];
+                let n = socket.read(&mut buf).await.unwrap();
+                let headers = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                assert!(headers.contains("x-auth-key: fixture"));
+                assert!(headers.contains("authorization: ") && !headers.contains("sample-secret"));
+                let response = format!(
+                    "HTTP/1.1 {code} Test\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            });
+            let result = verify_at(url.parse().unwrap(), "fixture", "sample-secret").await;
+            reply.await.unwrap();
+            match expected {
+                "valid" => assert_eq!(result, KeyStatus::Valid),
+                "rejected" => assert_eq!(result, KeyStatus::Rejected),
+                _ => assert!(matches!(result, KeyStatus::Unreachable(_))),
+            }
+        }
+    }
 
     #[test]
     fn authorization_matches_a_known_sha1() {

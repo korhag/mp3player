@@ -26,7 +26,6 @@ import {
   state,
   edit,
   get,
-  save,
   uid,
   source,
   keyOf,
@@ -445,7 +444,7 @@ export function Editor({
   const [b, B] = useState(String(end ?? (clip?.range.end_ms || 30000) / 1000))
   const ep = e.episode!,
     s = context || entryShow(e)
-  function submit() {
+  async function submit() {
     const id = note?.id || clip?.id || uid(),
       modified_ms = Math.max(Date.now(), (note?.modified_ms || clip?.modified_ms || 0) + 1)
     const patch: Record<string, unknown> = s ? source(s, ep) : {}
@@ -475,9 +474,12 @@ export function Editor({
         const nid = uid()
         patch['note:' + nid] = { id: nid, text: memo.trim(), target: { kind: 'clip', id }, modified_ms }
       }
-      if (clip && JSON.stringify(clip.range) !== JSON.stringify(range)) remove(e.id)
     }
-    edit(patch)
+    try {
+      await edit(patch)
+    } catch {
+      return // The store reports storage failures. Keep the editor open.
+    }
     sheet(null)
     toast(mode === 'clip' ? 'Clip saved' : 'Note saved')
   }
@@ -577,7 +579,6 @@ export function deleteItems(items: Item[]) {
     if (i.kind === 'clip') {
       for (const n of all<Note>('note'))
         if (itemKey(n.target) === itemKey(i)) patch['note:' + n.id] = null
-      remove(itemKey(i))
     }
   }
   for (const l of all<List>('list')) {
@@ -587,10 +588,9 @@ export function deleteItems(items: Item[]) {
     if (members.length !== l.members.length)
       patch['list:' + l.id] = { ...l, members, modified_ms: Date.now() }
   }
-  state.prefs.imports = state.prefs.imports.filter(
+  patch.imports = (get<Item[]>('imports') || []).filter(
     (i) => patch[itemKey(i)] !== null && !items.some((j) => itemKey(j) === itemKey(i)),
   )
-  save('prefs')
   edit(patch)
 }
 export function Options({ entry: e, context }: { entry: Entry; context?: Show }) {

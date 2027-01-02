@@ -35,8 +35,8 @@ pub use folders::FolderMessage;
 pub use menu::{MenuState, MenuTarget};
 pub use podcasts::PodcastMessage;
 pub use saved::{ClipField, DeleteSaved, SavedMessage, SavedSection, TransferAction};
-pub use server::ServerMessage;
 pub(crate) use saved::{Dialog as SavedDialog, item_text as saved_item_text};
+pub use server::ServerMessage;
 pub use settings::{FavoritesTransferAction, SettingsTab};
 pub(crate) use updates::Updater;
 
@@ -215,9 +215,11 @@ fn window_icon() -> Option<window::Icon> {
 }
 
 fn boot() -> (State, Task<Message>) {
-    let settings = Settings::load();
+    let mut settings = Settings::load();
+    let credential_warning = crate::settings::credentials::restore(&mut settings).err();
     let startup = STARTUP.get().cloned().unwrap_or_default();
     let mut state = State::from_settings(&settings);
+    state.podcasts.credential_warning = credential_warning;
     state.load_update_session(startup.is_empty());
     let mut tasks = Vec::new();
     if let Some(url) = state
@@ -234,7 +236,7 @@ fn boot() -> (State, Task<Message>) {
     if crate::podcast::credentials(&settings.podcast_index_key, &settings.podcast_index_secret)
         .is_some()
     {
-        tasks.push(Task::done(Message::Podcast(PodcastMessage::CheckKey)));
+        tasks.push(state.podcast(PodcastMessage::CheckKey));
     }
     tasks.push(state.check_for_updates(false));
     tasks.push(state.server_message(ServerMessage::Poll));
@@ -391,6 +393,9 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             if state.updater.dialog_open {
                 state.updater.dialog_open = false;
                 return Task::none();
+            }
+            if state.server.dialog_open() {
+                return state.server_message(ServerMessage::Later);
             }
             if state.saved.dialog.take().is_some() {
                 return Task::none();
@@ -556,15 +561,21 @@ impl State {
                 .map(|root| root.path.clone())
                 .collect(),
             browse_folders: self.folders.show_browser,
-            podcast_index_key: self.podcasts.saved_key.clone(),
-            podcast_index_secret: self.podcasts.saved_secret.clone(),
+            podcast_index_key: String::new(),
+            podcast_index_secret: String::new(),
             skip_back_secs: self.skip_back_secs,
             skip_forward_secs: self.skip_forward_secs,
             tab: self.tab,
             selected_show: self.saved_show.clone(),
         };
-        settings
-            .save()
+        let session = if self.podcasts.credential_warning
+            == Some(crate::settings::credentials::Warning::MigrationPending)
+        {
+            settings.save_pending()
+        } else {
+            settings.save()
+        };
+        session
             .and(crate::podcast::save_listening(&self.podcasts.listening))
             .and(crate::podcast::save_panes(&self.podcasts.panes))
     }

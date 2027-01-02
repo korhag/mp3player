@@ -28,7 +28,7 @@ mod settings_view;
 #[cfg(test)]
 mod settings_view_tests;
 #[cfg(test)]
-pub(crate) use settings_view_tests::settings_view_qa;
+pub(crate) use settings_view_tests::{server_review_qa, settings_view_qa};
 mod tabs;
 mod update_prompt;
 #[cfg(test)]
@@ -84,6 +84,18 @@ pub fn view(state: &State) -> Element<'_, Message> {
     }
     if state.saved.dialog.is_some() {
         layers.push(saved_view::dialog(state, palette));
+    }
+    if let Some(dialog) = state.server_dialog(palette) {
+        let card = container(dialog)
+            .padding(18)
+            .width(510)
+            .style(theme::surface_panel(palette));
+        layers.push(iced::widget::opaque(
+            container(card)
+                .center(Length::Fill)
+                .padding(18)
+                .style(update_prompt::scrim),
+        ));
     }
     if state.updater.dialog_open {
         layers.push(update_prompt::layer(&state.updater, palette));

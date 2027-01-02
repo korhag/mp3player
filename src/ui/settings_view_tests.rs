@@ -116,6 +116,18 @@ pub(crate) fn settings_view_qa(state: &mut State) {
         &mut state.podcasts.key_status,
         crate::podcast::KeyStatus::Missing,
     );
+    use crate::podcast::KeyStatus;
+    for (status, label) in [
+        (KeyStatus::Missing, "Not configured"),
+        (KeyStatus::Checking, "Verifying"),
+        (KeyStatus::Valid, "✓"),
+        (KeyStatus::Valid, "Connected"),
+        (KeyStatus::Rejected, "Connection failed"),
+    ] {
+        state.podcasts.key_status = status;
+        let _ = click(state, label);
+    }
+    state.podcasts.key_status = KeyStatus::Missing;
     state.tab = Tab::Podcasts;
     assert!(
         click(state, "Open settings")
@@ -127,4 +139,39 @@ pub(crate) fn settings_view_qa(state: &mut State) {
     state.favorites_transfer_busy = busy;
     state.settings_tab = settings_tab;
     state.tab = tab;
+}
+
+pub(crate) fn server_review_qa(state: &State) {
+    let mut renderer = iced::futures::executor::block_on(Renderer::new(
+        Font::DEFAULT,
+        Pixels(16.0),
+        Some("tiny-skia"),
+    ))
+    .unwrap();
+    let size = Size::new(780.0, 520.0);
+    let viewport = Rectangle::with_size(size);
+    let mut window = UserInterface::build(super::view(state), size, Cache::new(), &mut renderer);
+    let mut labels = Labels::default();
+    window.operate(&renderer, &mut labels);
+    for needle in [
+        "Sync with Server",
+        "Sound design",
+        "This device · Audio",
+        "Server · Music",
+        "Keep local group",
+        "Keep server group",
+        "Review later",
+        "Apply changes",
+    ] {
+        let bounds = labels
+            .0
+            .iter()
+            .find(|(label, _)| label == needle)
+            .unwrap_or_else(|| panic!("Missing {needle}"))
+            .1;
+        assert!(
+            bounds.is_within(&viewport),
+            "{needle} is outside the minimum window"
+        );
+    }
 }

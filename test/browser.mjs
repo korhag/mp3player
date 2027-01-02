@@ -11,9 +11,10 @@ await cp('dist/' + meta.id, join(dist, meta.id), { recursive: true })
 await writeFile(join(dist, 'current.json'), JSON.stringify(meta))
 const { url, api, close } = await fixture({ dist })
 const isWebKit = process.env.BROWSER === 'webkit'
+const tablet = process.argv.includes('--ipad')
 const browser = await (isWebKit ? webkit : chromium).launch()
 const context = await browser.newContext({
-  viewport: { width: 390, height: 844 },
+  viewport: tablet ? { width: 820, height: 1180 } : { width: 390, height: 844 },
   isMobile: true,
   hasTouch: true,
 })
@@ -55,6 +56,18 @@ let transfers = 0
 await context.addInitScript(() => {
   const original = window.fetch
   window.fetch = async (url, init) => {
+    if (String(url).startsWith('https://api.podcastindex.org/api/1.0/stats/current')) {
+      const headers = new Headers(init.headers)
+      if (!headers.get('Authorization') || !headers.get('X-Auth-Date'))
+        return Response.json({}, { status: 401 })
+      const key = headers.get('X-Auth-Key')
+      if (key === 'malformed') return Response.json({ status: 'true' })
+      if (key !== 'fixture') {
+        await new Promise((resolve) => setTimeout(resolve, 600))
+        return Response.json({ status: 'false' }, { status: 401 })
+      }
+      return Response.json({ status: 'true', stats: { feedCountTotal: 2000 } })
+    }
     if (String(url).startsWith('https://itunes.apple.com/')) {
       if (init.credentials !== 'omit' || [...new Headers(init.headers).keys()].length)
         throw Error('Unexpected credentials')
@@ -92,7 +105,7 @@ if (isWebKit) {
     ({ feed, rssXML }) => {
       const original = window.fetch
       window.fetch = async (url, init) => {
-        if (String(url).startsWith('https://api.podcastindex.org/')) {
+        if (String(url).startsWith('https://api.podcastindex.org/') && !String(url).includes('stats/current')) {
           if (String(url).includes('search/byterm')) {
             window.searchHeaders = Object.fromEntries(new Headers(init.headers))
           }
@@ -122,7 +135,7 @@ await context.route('https://podcast.example/**', (route) => {
     body: rss ? rssXML : sample,
   })
 })
-try {
+async function run() {
   await mkdir('test-results', { recursive: true })
   await page.goto(url)
   await button('Server connected').waitFor()
@@ -150,10 +163,51 @@ try {
     .getByRole('button', { name: /Podcast Index/ })
     .first()
     .click()
+  const apiStatus = page.locator('dialog [role=status]')
+  const expectStatus = (label) => apiStatus.filter({ hasText: label }).waitFor()
+  await expectStatus('Not configured')
+  await page.getByText('Enter credentials manually').click()
+  const keyField = page.getByPlaceholder('API key')
+  const secretField = page.getByPlaceholder('API secret')
+  for (const field of [keyField, secretField, page.getByLabel('Pairing code')])
+    assert.equal(await field.getAttribute('type'), 'password')
+  await keyField.fill('malformed')
+  await secretField.fill('example-secret')
+  await click('Save and check')
+  await expectStatus('Connection failed')
+  assert.equal(await button('Forget credentials').count(), 0)
   await page.getByLabel('Pairing code').fill(code)
   await click('Pair with desktop')
-  await page.getByText('Podcast Index connected').waitFor()
+  await expectStatus('Connected')
+  await apiStatus.locator('svg').waitFor()
+  assert.equal(await apiStatus.evaluate((e) => getComputedStyle(e).color), 'rgb(91, 225, 148)')
+  assert(!(await button('Forget credentials').getAttribute('class')).includes('danger'))
+  await keyField.fill('invalid')
+  await secretField.fill('invalid-secret')
+  await click('Save and check')
+  await expectStatus('Verifying')
+  await expectStatus('Connection failed')
+  await page.getByText('Podcast Index rejected the key or secret.').waitFor()
+  await click('Check saved credentials')
+  await expectStatus('Connected')
+  await snap('podcast-index' + (tablet ? '-ipad' : ''))
+  page.once('dialog', (dialog) => dialog.accept())
+  await click('Forget credentials')
+  await expectStatus('Not configured')
+  await keyField.fill('fixture')
+  await secretField.fill('fixture-secret')
+  await click('Save and check')
+  await expectStatus('Connected')
   await click('Close')
+  if (process.argv.includes('--credentials-only')) {
+    await page.reload()
+    await page.getByRole('button', { name: /Podcast Index/ }).getByText('Connected').waitFor()
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+    assert(!JSON.stringify(await updates()).includes('fixture-secret'))
+    assert.deepEqual(errors, [])
+    console.log('Passed Podcast Index setup, validation, replacement, removal and relaunch.')
+    return
+  }
   const first = await api('sync', {
     since: 0,
     batch: 'desktop',
@@ -171,7 +225,7 @@ try {
     body: sample,
   })
   assert(upload.ok, await upload.text())
-  await click('Sync and check for updates')
+  await click('Check for updates')
   await click('Podcasts')
   await button(show.title).waitFor()
   await snap('favorites')
@@ -185,11 +239,11 @@ try {
   if (isWebKit) await page.evaluate(() => (sessionStorage.tailnetDown = 'yes'))
   else await context.route(pattern, block)
   await click('Settings')
-  await click('Sync and check for updates')
+  await click('Check for updates')
   await button('Server unavailable').waitFor()
   await page.reload()
   await button('Server unavailable').waitFor()
-  await page.getByText('Paired').waitFor()
+  await page.getByRole('button', { name: /Podcast Index/ }).getByText('Connected').waitFor()
   await click('Podcasts')
   await click('Podcasts')
   const query = page.getByPlaceholder('Search podcasts or paste RSS')
@@ -217,7 +271,7 @@ try {
   if (isWebKit) await page.evaluate(() => sessionStorage.removeItem('tailnetDown'))
   else await context.unroute(pattern, block)
   await click('Settings')
-  await click('Sync and check for updates')
+  await click('Check for updates')
   await button('Server connected').waitFor()
   await wait(async () => (await updates()).changes.some((c) => c.key.startsWith('star:')))
   await click('Library')
@@ -287,6 +341,7 @@ try {
   await page
     .locator('dialog input[type=file]')
     .setInputFiles({ name: 'soundkeep.json', mimeType: 'application/json', buffer: Buffer.from(json) })
+  await click('Apply changes')
   await page.getByText('Collection imported').waitFor()
   await context.setOffline(false)
   await wait(async () =>
@@ -297,7 +352,7 @@ try {
   assert.equal(transfers, 1)
   await click('Settings')
   await page.getByText('Osaka Jade').waitFor()
-  await page.getByText('Paired').waitFor()
+  await page.getByRole('button', { name: /Podcast Index/ }).getByText('Connected').waitFor()
   // Publish a second build into a disposable release tree, first with a broken asset.
   const next = { ...meta, id: '1234567890abcdef', version: '9.8.7', integrity: { ...meta.integrity } }
   await cp(join(dist, meta.id), join(dist, next.id), { recursive: true })
@@ -308,7 +363,7 @@ try {
   )
   await writeFile(file, html)
   await writeFile(join(dist, 'current.json'), JSON.stringify(next))
-  await click('Sync and check for updates')
+  await click('Check for updates')
   await button('Update available · 9.8.7').waitFor()
   await click('Install 9.8.7 and reopen')
   await page.getByText('Incomplete download').waitFor()
@@ -329,7 +384,7 @@ try {
   await button('Remove download Crossing the harbor').waitFor()
   await context.setOffline(false)
   await click('Settings')
-  await click('Sync and check for updates')
+  await click('Check for updates')
   await button('Server connected').waitFor()
   await click('Saved')
   await click('Shows')
@@ -374,7 +429,7 @@ try {
   await page.waitForFunction(() => !document.querySelector('audio').paused)
   await context.setOffline(false)
   await click('Settings')
-  await click('Sync and check for updates')
+  await click('Check for updates')
   await button('Server connected').waitFor()
   await click('Library')
   await phoneFolder.click()
@@ -406,6 +461,9 @@ try {
   console.log(
     'Passed mobile install, credentials, two-way sync, offline playback and clip encoding, update integrity, rollback and layout checks.',
   )
+}
+try {
+  await run()
 } catch (err) {
   console.error({ notices, transfers })
   await snap('failure').catch(() => {})

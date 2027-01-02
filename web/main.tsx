@@ -34,6 +34,7 @@ import { state, init, version, save, useStore, themes, navigate, notify, toast }
 import { Art, DownloadButton, Editor, Options, Sheets, time, useSheet } from './common'
 import { Podcasts, Library, Queue } from './browse'
 import { cleanInterrupted, retry } from './downloads'
+import { monitorPodcast } from './podcasts'
 import {
   usePlayhead,
   current,
@@ -341,6 +342,7 @@ function App() {
 const root = createRoot(document.getElementById('root')!)
 init()
   .then(() => {
+    monitorPodcast()
     restore()
     cleanInterrupted().catch(toast)
     retry()

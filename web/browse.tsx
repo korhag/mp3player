@@ -122,7 +122,7 @@ function ShowMenu({ s }: { s: Show }) {
           const name = prompt('New group name')?.trim()
           if (name) {
             detach()
-            rows.push({ Group: { name, shows: [feed], collapsed: false } })
+            rows.push({ Group: { id: uid(), name, shows: [feed], collapsed: false } })
             apply()
           }
         }}

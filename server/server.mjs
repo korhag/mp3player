@@ -19,7 +19,7 @@ async function body(req, max = 32 * 1024 * 1024, raw = false) {
   }
   const data = Buffer.concat(chunks)
   if (raw) return data
-  const sync = req.url.split('?')[0] === '/api/v1/sync'
+  const sync = req.url.startsWith('/api/v1/sync')
   try {
     return JSON.parse(data, (k, v) =>
       k === 'local_path' || (sync && ['apiKey', 'api_key', 'secret', 'api_secret'].includes(k))
@@ -93,7 +93,7 @@ export async function createServer({
     'Configure SOUNDKEEP_OWNER and SOUNDKEEP_ORIGIN',
   )
   await mkdir(data, { recursive: true, mode: 0o700 })
-  const { db, sync } = openStore(join(data, 'library.sqlite'))
+  const { db, sync, preview, commit } = openStore(join(data, 'library.sqlite'))
   const music = await library(
     db,
     join(data, 'music'),
@@ -132,6 +132,8 @@ export async function createServer({
       const post = req.method === 'POST'
       if (!['GET', 'HEAD'].includes(req.method)) {
         requireThat(req.headers['x-soundkeep'] === '1', 'Invalid client', 403)
+        if (post && p === '/api/v1/sync/preview') return json(preview(await body(req)))
+        if (post && p === '/api/v1/sync/commit') return json(commit(await body(req)))
         if (post && p === '/api/v1/sync') return json(sync(await body(req)))
         if (post && p === '/api/v1/pair') return json(pair(await body(req, 4096)))
         if (post && p === '/api/v1/podcast') {
@@ -158,7 +160,7 @@ export async function createServer({
       const release = await current()
       if (p === '/api/v1/release') return json(release)
       if (p === '/api/v1/health')
-        return json({ version: release.version, id: release.id, library: music.version() })
+        return json({ version: release.version, id: release.id, library: music.version(), sync: 2 })
       const exact = p.match(/^\/release\/([a-f0-9]{16})(\/.*)$/)
       const asset = exact?.[2] || (p === '/' ? '/index.html' : p)
       requireThat(/^\/(?:assets\/)?[\w.-]+$/.test(asset) && types[extname(asset)], 'Not found', 404)

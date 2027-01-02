@@ -8,7 +8,18 @@ Soundkeep is a music and podcast player for [desktop](#desktop-installation) and
 2. Tap **Share → Add to Home Screen**, enable **Open as Web App** if offered, then tap **Add**. Launch Soundkeep **from its new icon** while connected. Tap the version at the top and wait for **Ready offline**. Safari and the installed app can have separate storage.
 3. If an older Soundkeep icon is already on the Home Screen, keep it until the new install works. Open the server link in Safari, reload twice, and confirm `/manifest.webmanifest` contains `"id": "soundkeep"`. Add Soundkeep to the Home Screen again and open that new icon. Downloads and phone-only music stay with the icon that saved them, so copy or re-download anything you still need before you delete the old icon.
 4. On the updated desktop app, enter the same link in **Settings → Server** and choose **Connect**. This view also shows a QR code and **Copy link**. Choose **Share Podcast Index credentials** if your desktop already has them.
-5. In the installed app open **Settings → Podcast Index**. Enter the eight-digit code within five minutes or enter your key and secret directly. The code works once. The phone keeps credentials in local encrypted storage. Use **Forget credentials** to clear them.
+5. In the installed app open **Settings → Podcast Index**. Enter the eight-digit code within five minutes or enter your key and secret directly. The code works once. A green **✓ Connected** means Podcast Index accepted the current credentials. This check works independently of server sync. Retry a failed check after reconnecting. **Forget credentials** clears the saved pair from this device.
+
+Desktop stores the pair in the operating system’s credential store. Unlock it when upgrading so Soundkeep can verify the migration before removing the old settings fields. On Linux, use an unlocked Secret Service keyring. A complete pair of Podcast Index environment variables still takes precedence. The PWA keeps encrypted credentials on each device. The optional pairing code uses a temporary handoff on the private server. Metadata sync, backups and JSON files exclude the credentials.
+
+### Review and sync podcasts
+
+Open **Settings → Server** on desktop or tap the server badge on iPhone or iPad. Review the first connection, then use **Sync Now** for an incremental merge. The summary shows additions, updates, removals and conflicts. Automatic sync applies safe changes while Soundkeep is open and checks again after reconnecting or returning to the app.
+
+- **Export to Server** merges the whole podcast library into the server. **Import from Server** merges it into this device. Each action preserves unrelated records. If automatic sync is on, two-way sync resumes immediately afterward and can transfer other edits in the opposite direction. Pause it first to keep the transfer one-way.
+- Choose the local or server group for each show. Apply the same choice to the remaining group conflicts in this review if needed. Different versions of notes and clips default to **Keep both**.
+- Review all proposed removals together. One confirmation covers the listed records. Postponing keeps them pending while unrelated edits continue. Missing items alone never authorize removal.
+- Local JSON remains available for selective transfers. To undo a bulk change, open the server settings and restore a metadata backup. Restoring pauses automatic sync. Review **Sync Now** before turning it back on. Audio stays on the device.
 
 ### Listening and syncing
 
@@ -40,6 +51,10 @@ sudo tailscale serve --bg --https=8443 http://127.0.0.1:8788
 Use the private `https://<server>.<tailnet>.ts.net:8443/` address printed by `tailscale serve status`. Keep the backend on loopback. It relies on Tailscale Serve for the owner's login header. Devices signed in as another user or tagged devices will be refused. Leave Funnel off.
 
 The service indexes `~/Music/Soundkeep` in place. To change folders, set `SOUNDKEEP_MUSIC_ROOTS=/path/to/music:/another/folder` in `~/.config/soundkeep/server.env` and run `systemctl --user restart soundkeep.service`. Subfolders are scanned every minute and symlinks are skipped. Back up the database and uploaded music under `~/.local/share/soundkeep-server` along with the original indexed folders.
+
+**Upgrading to 0.9.0.** Update the private server and clients together. Earlier servers cannot preview edits. After the first reviewed write the updated server refuses writes from older clients. Keep their local data and update them in place so pending edits can still be reviewed.
+
+**Server recovery.** The database retains five recent metadata snapshots before bulk or destructive writes. For recovery, stop the user service and run `node server/recover.mjs list` as the server owner with the same `SOUNDKEEP_DATA` as the service. Run `node server/recover.mjs restore BACKUP_ID` with the selected number. This saves the current state first, restores earlier versions of the listed podcast records and preserves unrelated later additions. Restart the service, then reconnect desktop and use **Sync Now** on mobile to review the restored library.
 
 On this checkout the installer enables a local post-merge hook. A fast-forward pull on `main` builds and tests a staged release, switches the user service and checks its health. Run `bash server/publish.sh` manually after other update methods. Use `journalctl --user -u soundkeep.service` to diagnose startup issues. Enable systemd lingering for the service account if it needs to run while logged out.
 

@@ -494,8 +494,23 @@ window.addEventListener('soundkeep-clip', (event) => {
   const old = state.downloads[key]?.entry.clip || state.waiting.find((e) => e.id === key)?.clip
   if (
     old &&
-    (!value || value.range.start_ms !== old.range.start_ms || value.range.end_ms !== old.range.end_ms)
+    (!value || value.range.start_ms !== old.range.start_ms || value.range.end_ms !== old.range.end_ms ||
+      value.episode.feed_url !== old.episode.feed_url || value.episode.guid !== old.episode.guid)
   ) {
-    remove(key)
+    cancel(key)
+    // A rendered clip is also a local audio file. Keep it in Downloads
+    // under a separate key so a changed range cannot play the old bytes.
+    commits = commits.then(async () => {
+      const d = state.downloads[key]
+      if (!d) return
+      const id = 'archive:' + uid()
+      const entry = { ...d.entry, id, title: d.entry.title + ' (previous clip)',
+        clip: undefined, episode: undefined, url: '' }
+      const next = { ...state.downloads, [id]: { ...d, entry } }
+      delete next[key]
+      await (await db).put('meta', next, 'downloads')
+      state.downloads = next
+      notify()
+    }).catch(toast)
   }
 })

@@ -15,6 +15,8 @@ use crate::config;
 use crate::queue::RepeatMode;
 use crate::theme::ThemeId;
 
+pub(crate) mod credentials;
+
 fn default_volume() -> f32 {
     0.8
 }
@@ -75,9 +77,10 @@ pub struct Settings {
     pub music_folders: Vec<PathBuf>,
     #[serde(default)]
     pub browse_folders: bool,
-    #[serde(default)]
+    // Read pre-keyring settings once, never put credentials in a new file.
+    #[serde(default, skip_serializing)]
     pub podcast_index_key: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub podcast_index_secret: String,
     #[serde(default = "default_skip_back")]
     pub skip_back_secs: u32,
@@ -118,7 +121,16 @@ impl Settings {
     //          Missing or unreadable files return defaults.
     // --------------------------------------------------------
     pub fn load() -> Self {
-        Self::load_from(&config::settings_path())
+        let path = config::settings_path();
+        let mut settings = Self::load_from(&path);
+        if (!settings.podcast_index_key.is_empty() || !settings.podcast_index_secret.is_empty())
+            && let Some(mut pending) = Self::read(&path.with_extension("pending.json"))
+        {
+            pending.podcast_index_key = settings.podcast_index_key;
+            pending.podcast_index_secret = settings.podcast_index_secret;
+            settings = pending;
+        }
+        settings
     }
 
     // --------------------------------------------------------
@@ -126,22 +138,18 @@ impl Settings {
     // Purpose: Reads settings from an explicit path. Used by tests.
     // --------------------------------------------------------
     pub fn load_from(path: &Path) -> Self {
-        let Ok(text) = fs::read_to_string(path) else {
-            return Self::default();
-        };
-        match serde_json::from_str::<Settings>(&text) {
-            Ok(mut settings) => {
-                if !settings.volume.is_finite() {
-                    settings.volume = default_volume();
-                }
-                settings.volume = settings.volume.clamp(0.0, config::MAX_VOLUME);
-                settings.skip_back_secs = settings.skip_back_secs.clamp(1, config::MAX_SKIP_SECS);
-                settings.skip_forward_secs =
-                    settings.skip_forward_secs.clamp(1, config::MAX_SKIP_SECS);
-                settings
-            }
-            Err(_) => Self::default(),
+        Self::read(path).unwrap_or_default()
+    }
+
+    fn read(path: &Path) -> Option<Self> {
+        let mut settings = serde_json::from_slice::<Settings>(&fs::read(path).ok()?).ok()?;
+        if !settings.volume.is_finite() {
+            settings.volume = default_volume();
         }
+        settings.volume = settings.volume.clamp(0.0, config::MAX_VOLUME);
+        settings.skip_back_secs = settings.skip_back_secs.clamp(1, config::MAX_SKIP_SECS);
+        settings.skip_forward_secs = settings.skip_forward_secs.clamp(1, config::MAX_SKIP_SECS);
+        Some(settings)
     }
 
     // --------------------------------------------------------
@@ -149,7 +157,16 @@ impl Settings {
     // Purpose: Writes settings to the per-user data folder.
     // --------------------------------------------------------
     pub fn save(&self) -> io::Result<()> {
-        self.save_to(&config::settings_path())
+        let path = config::settings_path();
+        self.save_to(&path)?;
+        let _ = fs::remove_file(path.with_extension("pending.json"));
+        Ok(())
+    }
+
+    // Keep preferences and the queue current without rewriting the user's
+    // only copy of legacy credentials when the OS keychain is locked.
+    pub fn save_pending(&self) -> io::Result<()> {
+        self.save_to(&config::settings_path().with_extension("pending.json"))
     }
 
     // --------------------------------------------------------
@@ -160,8 +177,11 @@ impl Settings {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let json = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
-        fs::write(path, json)
+        let file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+        serde_json::to_writer_pretty(&file, self).map_err(io::Error::other)?;
+        file.as_file().sync_all()?;
+        file.persist(path)?;
+        Ok(())
     }
 }
 

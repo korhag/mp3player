@@ -7,6 +7,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.9.0] - 2027-01-02
+
+### Added
+
+- Preview full-library imports and exports on the private server, or use Sync Now to merge changes in both directions. Offline edits remain pending until acknowledged.
+- Review group assignments, compare conflicting notes and clip times, and confirm all proposed removals in one list. Recover metadata from a backup before a bulk change.
+
+### Changed
+
+- Podcast Index shows a green check only after verification. Both credential fields are masked, and desktop credentials move from settings to protected storage.
+- Automatic sync applies compatible edits while holding unresolved changes for review. JSON backups and downloaded audio remain available offline.
+
+### Fixed
+
+- Missing records no longer imply deletion. Interrupted syncs can retry without duplicating records or discarding newer edits.
+
 ## [0.8.4] - 2026-12-30
 
 ### Fixed

@@ -55,6 +55,12 @@ fn stamp(path: &Path) -> Option<(u64, u128)> {
     ))
 }
 impl Music {
+    pub(super) fn playlist_key(&self, name: &str) -> Option<String> {
+        self.linked
+            .get(name)
+            .map(|item| format!("playlist:{}", item.id))
+    }
+
     fn hash(&mut self, path: &Path) -> Option<String> {
         let (bytes, mtime) = stamp(path)?;
         if let Some(old) = self.hashes.get(path)

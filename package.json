@@ -9,7 +9,7 @@
     "build": "tsc --noEmit && node server/build.mjs",
     "start": "node server/server.mjs",
     "test": "node --test test/*.test.mjs",
-    "test:browser": "node test/player.mjs && node test/browser.mjs"
+    "test:browser": "node test/player.mjs && node test/browser.mjs && node test/sync.mjs"
   },
   "dependencies": {
     "@breezystack/lamejs": "1.2.7",

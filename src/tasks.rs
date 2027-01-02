@@ -204,6 +204,15 @@ impl State {
                     self.rename_target = None;
                 }
                 self.status = format!("Deleted playlist \"{name}\".");
+                if self.podcasts.collection_error.is_none()
+                    && self
+                        .server
+                        .removed_playlist(&mut self.podcasts.collection, &name)
+                    && let Err(e) = self.podcasts.collection.save()
+                {
+                    self.status =
+                        format!("Playlist deleted locally. Could not queue its removal. {e}");
+                }
                 self.refresh_playlists();
             }
             Err(error) => self.status = format!("Could not delete playlist: {error}"),

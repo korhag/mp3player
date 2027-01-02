@@ -26,6 +26,8 @@ pub const DRAG_THRESHOLD: f32 = 8.0;
 pub enum FavoriteItem {
     Show(String),
     Group {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<uuid::Uuid>,
         name: String,
         #[serde(default)]
         collapsed: bool,
@@ -201,6 +203,7 @@ pub fn reconcile(items: Vec<FavoriteItem>, favorites: &[Show]) -> Vec<FavoriteIt
                 }
             }
             FavoriteItem::Group {
+                id,
                 name,
                 collapsed,
                 shows,
@@ -213,6 +216,7 @@ pub fn reconcile(items: Vec<FavoriteItem>, favorites: &[Show]) -> Vec<FavoriteIt
                     .collect::<Vec<_>>();
                 if !shows.is_empty() {
                     out.push(FavoriteItem::Group {
+                        id,
                         name,
                         collapsed,
                         shows,
@@ -274,6 +278,7 @@ pub fn group_with(
                 |item| matches!(item, FavoriteItem::Show(feed_url) if feed_url == target),
             )?;
             items[index] = FavoriteItem::Group {
+                id: Some(uuid::Uuid::new_v4()),
                 name: "New group".to_string(),
                 collapsed: false,
                 shows: vec![target.to_string(), dragged.to_string()],
@@ -540,6 +545,7 @@ mod tests {
         let items = vec![
             FavoriteItem::Show("gone".to_string()),
             FavoriteItem::Group {
+                id: None,
                 name: "News".to_string(),
                 collapsed: false,
                 shows: vec!["keep".to_string(), "also-gone".to_string()],
@@ -551,6 +557,7 @@ mod tests {
             reconciled,
             vec![
                 FavoriteItem::Group {
+                    id: None,
                     name: "News".to_string(),
                     collapsed: false,
                     shows: vec!["keep".to_string()],
@@ -565,10 +572,14 @@ mod tests {
         let mut items = loose(&["a", "b", "c"]);
         let change = group_with(&mut items, "c", "a");
         assert_eq!(change, Some(GroupChange::Created(0)));
+        let FavoriteItem::Group { id: Some(id), .. } = items[0] else {
+            panic!("New group needs a stable id");
+        };
         assert_eq!(
             items,
             vec![
                 FavoriteItem::Group {
+                    id: Some(id),
                     name: "New group".to_string(),
                     collapsed: false,
                     shows: vec!["a".to_string(), "c".to_string()],
@@ -583,6 +594,7 @@ mod tests {
         let mut items = vec![
             FavoriteItem::Show("loose".to_string()),
             FavoriteItem::Group {
+                id: None,
                 name: "News".to_string(),
                 collapsed: false,
                 shows: vec!["a".to_string(), "b".to_string()],
@@ -593,6 +605,7 @@ mod tests {
         assert_eq!(
             items,
             vec![FavoriteItem::Group {
+                id: None,
                 name: "News".to_string(),
                 collapsed: false,
                 shows: vec!["a".to_string(), "loose".to_string(), "b".to_string()],
@@ -603,6 +616,7 @@ mod tests {
     #[test]
     fn group_with_reorders_inside_the_same_group() {
         let mut items = vec![FavoriteItem::Group {
+            id: None,
             name: "News".to_string(),
             collapsed: false,
             shows: vec!["a".to_string(), "b".to_string(), "c".to_string()],
@@ -631,6 +645,7 @@ mod tests {
         let mut items = vec![
             FavoriteItem::Show("loose".to_string()),
             FavoriteItem::Group {
+                id: None,
                 name: "News".to_string(),
                 collapsed: false,
                 shows: vec!["a".to_string(), "b".to_string()],
@@ -658,6 +673,7 @@ mod tests {
             vec![
                 FavoriteItem::Show("b".to_string()),
                 FavoriteItem::Group {
+                    id: None,
                     name: "News".to_string(),
                     collapsed: false,
                     shows: vec!["a".to_string(), "loose".to_string()],
@@ -687,6 +703,7 @@ mod tests {
         let mut items = vec![
             FavoriteItem::Show("a".to_string()),
             FavoriteItem::Group {
+                id: None,
                 name: "News".to_string(),
                 collapsed: true,
                 shows: vec!["b".to_string(), "c".to_string()],
@@ -742,6 +759,7 @@ mod tests {
     fn dropping_on_the_end_of_the_list_removes_a_show_from_its_group() {
         let mut items = vec![
             FavoriteItem::Group {
+                id: None,
                 name: "News".to_string(),
                 collapsed: false,
                 shows: vec!["a".to_string(), "b".to_string()],
@@ -754,6 +772,7 @@ mod tests {
             items,
             vec![
                 FavoriteItem::Group {
+                    id: None,
                     name: "News".to_string(),
                     collapsed: false,
                     shows: vec!["b".to_string()],
@@ -768,11 +787,13 @@ mod tests {
     fn dropping_a_group_inside_another_moves_it_after_that_group() {
         let mut items = vec![
             FavoriteItem::Group {
+                id: None,
                 name: "First".to_string(),
                 collapsed: false,
                 shows: vec!["a".to_string()],
             },
             FavoriteItem::Group {
+                id: None,
                 name: "Second".to_string(),
                 collapsed: false,
                 shows: vec!["b".to_string()],
@@ -809,6 +830,7 @@ mod tests {
             std::process::id()
         ));
         let items = vec![FavoriteItem::Group {
+            id: None,
             name: "News".to_string(),
             collapsed: true,
             shows: vec!["https://example.com/feed.xml".to_string()],

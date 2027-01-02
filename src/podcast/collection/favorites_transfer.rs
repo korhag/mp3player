@@ -101,21 +101,40 @@ impl Collection {
                     }
                 }
                 FavoriteItem::Group {
+                    id,
                     name,
                     collapsed,
                     mut shows,
                 } => {
-                    let matched = local_groups.get_mut(&name).and_then(VecDeque::pop_front);
+                    let matched = id.and_then(|stable| self.groups.iter().position(|row| {
+                        matches!(row, FavoriteItem::Group { id: Some(other), .. } if *other == stable)
+                    })).or_else(|| {
+                        // Legacy files identify possibly duplicate names by occurrence.
+                        let choices = local_groups.get_mut(&name)?;
+                        if id.is_none() {
+                            return choices.pop_front();
+                        }
+                        let at = choices.iter().position(|&i| matches!(
+                            self.groups[i], FavoriteItem::Group { id: None, .. }
+                        ))?;
+                        choices.remove(at)
+                    });
                     shows.retain(|feed| new_feeds.contains(feed));
                     if shows.is_empty() {
                         continue;
                     }
                     if let Some(index) = matched
-                        && let FavoriteItem::Group { shows: members, .. } = &mut self.groups[index]
+                        && let FavoriteItem::Group {
+                            id: current,
+                            shows: members,
+                            ..
+                        } = &mut self.groups[index]
                     {
+                        *current = current.or(id);
                         members.extend(shows);
                     } else {
                         self.groups.push(FavoriteItem::Group {
+                            id,
                             name,
                             collapsed,
                             shows,
@@ -176,10 +195,16 @@ impl FavoritesTransfer {
                 return Err(invalid("The file contains an invalid podcast artwork URL."));
             }
         }
+        let mut group_ids = HashSet::new();
         for item in &self.groups {
             let members = match item {
                 FavoriteItem::Show(feed) => std::slice::from_ref(feed),
-                FavoriteItem::Group { name, shows, .. } => {
+                FavoriteItem::Group {
+                    id, name, shows, ..
+                } => {
+                    if id.is_some_and(|id| id.is_nil() || !group_ids.insert(id)) {
+                        return Err(invalid("Invalid or duplicate group identity."));
+                    }
                     if name.trim().is_empty() || shows.is_empty() {
                         return Err(invalid(
                             "The file contains a group without a name or podcasts.",
@@ -219,6 +244,7 @@ mod tests {
 
     fn group(name: &str, collapsed: bool, members: &[&str]) -> FavoriteItem {
         FavoriteItem::Group {
+            id: None,
             name: name.to_owned(),
             collapsed,
             shows: members.iter().map(|member| feed(member)).collect(),

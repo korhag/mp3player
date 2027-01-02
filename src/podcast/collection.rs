@@ -1,6 +1,7 @@
 mod favorites_transfer;
 mod transfer;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader};
 use std::path::Path;
@@ -176,7 +177,11 @@ pub struct Collection {
     pub episode_favorites: Vec<EpisodeKey>,
     pub items: Resources,
     #[serde(default)]
-    imported_items: Vec<Item>,
+    pub(crate) imported_items: Vec<Item>,
+    // Saved with the edit that removed the item. Never infer deletion from
+    // a pruned cache, an incomplete import, or a missing row on the server.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) sync_removals: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Default for Collection {
@@ -188,6 +193,7 @@ impl Default for Collection {
             episode_favorites: Vec::new(),
             items: Resources::default(),
             imported_items: Vec::new(),
+            sync_removals: BTreeMap::new(),
         }
     }
 }
@@ -468,6 +474,7 @@ mod tests {
             let legacy_path = config::favorites_path();
             write_json(&legacy_path, &old).unwrap();
             let groups = vec![FavoriteItem::Group {
+                id: None,
                 name: "News".to_string(),
                 collapsed: true,
                 shows: vec![feed.to_string()],

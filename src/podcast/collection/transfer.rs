@@ -3,11 +3,12 @@ use std::io;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{
-    Clip, Collection, EpisodeKey, EpisodeSource, Item, Note, NoteTarget, Resources, SavedList,
-    VERSION, invalid, push_unique, read_json, write_json,
+    Collection, EpisodeKey, EpisodeSource, Item, NoteTarget, Resources, SavedList, VERSION,
+    invalid, push_unique, read_json, write_json,
 };
 use crate::podcast::{feed_url, merge_episodes, reconcile};
 
@@ -67,6 +68,37 @@ impl Merge {
 }
 
 impl Collection {
+    /// JSON files have no common sync revision. Show both edits before adding
+    /// a separate, linked copy, even when one device has a newer clock.
+    pub fn conflicts(&self, incoming: &Transfer) -> Vec<String> {
+        let mut differences = Vec::new();
+        for clip in &incoming.resources.clips {
+            if let Some(saved) = self.items.clip(clip.id)
+                && (saved.title != clip.title
+                    || saved.range != clip.range
+                    || saved.episode != clip.episode)
+            {
+                differences.push(format!(
+                    "Local: {} ({}–{} ms)\nFile: {} ({}–{} ms)",
+                    saved.title,
+                    saved.range.start_ms,
+                    saved.range.end_ms,
+                    clip.title,
+                    clip.range.start_ms,
+                    clip.range.end_ms,
+                ));
+            }
+        }
+        for note in &incoming.resources.notes {
+            if let Some(saved) = self.items.note(note.id)
+                && (saved.text != note.text || saved.target != note.target)
+            {
+                differences.push(format!("Local: {}\nFile: {}", saved.text, note.text));
+            }
+        }
+        differences
+    }
+
     pub fn export(
         &self,
         selection: Vec<Item>,
@@ -382,32 +414,80 @@ fn merge_transfer(resources: &mut Resources, mut incoming: Transfer) -> (Transfe
         merge.aliases.insert(original, key.clone());
         merge.items.entry(Item::Episode(key)).or_insert(change);
     }
+    let mut copies = HashMap::new();
     for mut clip in clips {
         remap_key(&mut clip.episode, &merge.aliases);
+        let original = clip.id;
+        if let Some(saved) = resources.clip(original)
+            && (saved.title != clip.title
+                || saved.range != clip.range
+                || saved.episode != clip.episode)
+        {
+            let mut attempt = 0;
+            loop {
+                clip.id = version_id(&(original, &clip.title, &clip.range, &clip.episode, attempt));
+                if resources.clip(clip.id).is_none_or(|old| {
+                    old.title == clip.title
+                        && old.range == clip.range
+                        && old.episode == clip.episode
+                }) {
+                    break;
+                }
+                attempt += 1;
+            }
+            copies.insert(Item::Clip(original), Item::Clip(clip.id));
+        }
         let item = Item::Clip(clip.id);
-        let change = merge_latest(&mut resources.clips, clip, |clip: &Clip| {
-            (clip.id, clip.modified_ms)
-        });
+        let change = if resources.clip(clip.id).is_some() {
+            Change::Existing
+        } else {
+            resources.clips.push(clip);
+            Change::Added
+        };
         merge.items.insert(item, change);
     }
     for mut note in notes {
         if let NoteTarget::Episode(key) = &mut note.target {
             remap_key(key, &merge.aliases);
+        } else if let NoteTarget::Clip(id) = &mut note.target
+            && let Some(Item::Clip(copy)) = copies.get(&Item::Clip(*id))
+        {
+            *id = *copy;
+        }
+        let original = note.id;
+        if let Some(saved) = resources.note(original)
+            && (saved.text != note.text || saved.target != note.target)
+        {
+            let mut attempt = 0;
+            loop {
+                note.id = version_id(&(original, &note.text, &note.target, attempt));
+                if resources
+                    .note(note.id)
+                    .is_none_or(|old| old.text == note.text && old.target == note.target)
+                {
+                    break;
+                }
+                attempt += 1;
+            }
+            copies.insert(Item::Note(original), Item::Note(note.id));
         }
         let item = Item::Note(note.id);
-        let change = merge_latest(&mut resources.notes, note, |note: &Note| {
-            (note.id, note.modified_ms)
-        });
+        let change = if resources.note(note.id).is_some() {
+            Change::Existing
+        } else {
+            resources.notes.push(note);
+            Change::Added
+        };
         merge.items.insert(item, change);
     }
     for mut list in lists {
-        list.members = remap_items(list.members, &merge.aliases);
+        list.members = remap_items(list.members, &merge.aliases, &copies);
         let id = list.id;
         merge
             .lists
             .insert(id, merge_list(&mut resources.lists, list));
     }
-    incoming.selection = remap_items(incoming.selection, &merge.aliases);
+    incoming.selection = remap_items(incoming.selection, &merge.aliases, &copies);
     for key in &mut incoming.favorite_episodes {
         remap_key(key, &merge.aliases);
     }
@@ -423,19 +503,9 @@ fn merge_episode(resources: &mut Resources, source: EpisodeSource) -> (EpisodeKe
     (key, Change::Added)
 }
 
-fn merge_latest<T>(items: &mut Vec<T>, item: T, identity: impl Fn(&T) -> (Uuid, u64)) -> Change {
-    let (id, modified) = identity(&item);
-    if let Some(existing) = items.iter_mut().find(|existing| identity(existing).0 == id) {
-        if modified > identity(existing).1 {
-            *existing = item;
-            Change::Updated
-        } else {
-            Change::Existing
-        }
-    } else {
-        items.push(item);
-        Change::Added
-    }
+fn version_id(fields: &impl Serialize) -> Uuid {
+    let digest = Sha256::digest(serde_json::to_vec(fields).expect("serializable podcast fields"));
+    Uuid::from_bytes(digest[..16].try_into().unwrap())
 }
 
 fn merge_list(lists: &mut Vec<SavedList>, list: SavedList) -> Change {
@@ -465,11 +535,17 @@ fn remap_key(key: &mut EpisodeKey, aliases: &HashMap<EpisodeKey, EpisodeKey>) {
     }
 }
 
-fn remap_items(items: Vec<Item>, aliases: &HashMap<EpisodeKey, EpisodeKey>) -> Vec<Item> {
+fn remap_items(
+    items: Vec<Item>,
+    aliases: &HashMap<EpisodeKey, EpisodeKey>,
+    copies: &HashMap<Item, Item>,
+) -> Vec<Item> {
     let mut result = Vec::new();
     for mut item in items {
         if let Item::Episode(key) = &mut item {
             remap_key(key, aliases);
+        } else if let Some(copy) = copies.get(&item) {
+            item = copy.clone();
         }
         push_unique(&mut result, item);
     }
@@ -479,7 +555,7 @@ fn remap_items(items: Vec<Item>, aliases: &HashMap<EpisodeKey, EpisodeKey>) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::podcast::{ClipRange, Episode, FavoriteItem, Show};
+    use crate::podcast::{Clip, ClipRange, Episode, FavoriteItem, Note, Show};
 
     fn sample_collection() -> (Collection, EpisodeKey, Uuid, Uuid, Uuid) {
         let mut collection = Collection::default();
@@ -586,9 +662,28 @@ mod tests {
         edited.modified_ms = 2;
         let bundle = collection.export(vec![Item::Note(note)], &[], None);
         bundle.write(&path).unwrap();
-        assert_eq!(restored.import(Transfer::read(&path).unwrap()).updated, 1);
-        assert_eq!(restored.items.note(note).unwrap().text, "Edited text");
-        assert_eq!(restored.items.notes.len(), 2);
+        assert_eq!(restored.conflicts(&bundle).len(), 1);
+        assert_eq!(restored.import(Transfer::read(&path).unwrap()).added, 1);
+        assert_eq!(restored.items.note(note).unwrap().text, "Original text");
+        assert_eq!(restored.items.notes.len(), 3);
+        assert!(restored.items.notes.iter().any(|n| n.text == "Edited text"));
+        assert_eq!(restored.import(bundle).added, 0);
+    }
+
+    #[test]
+    fn divergent_clip_keeps_the_imported_note_and_list_with_its_range() {
+        let (mut old, _, clip, note, list) = sample_collection();
+        let mut edited = old.clone();
+        edited.items.clips[0].range.end_ms = 4500;
+        let file = edited.export(vec![], &[list], Some(list));
+        old.import(file.clone());
+        let fork = old.items.clips.iter().find(|c| c.id != clip).unwrap();
+        let linked = old.items.notes.iter().find(|n| n.id != note).unwrap();
+        assert_eq!(linked.target, NoteTarget::Clip(fork.id));
+        let members = &old.items.list(list).unwrap().members;
+        assert!(members.contains(&Item::Clip(fork.id)) && members.contains(&Item::Note(linked.id)));
+        assert_eq!(old.import(file).added, 0);
+        assert_eq!((old.items.clips.len(), old.items.notes.len()), (2, 2));
     }
 
     #[test]

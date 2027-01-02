@@ -93,30 +93,45 @@ fn favorites(state: &State, palette: AppPalette) -> Element<'_, Message> {
 }
 
 fn podcast_index(state: &State, palette: AppPalette) -> Element<'_, Message> {
+    let env = podcast::using_environment();
+    let saved = !state.podcasts.saved_key.is_empty() || !state.podcasts.saved_secret.is_empty();
     let dirty = state.podcasts.key_input != state.podcasts.saved_key
         || state.podcasts.secret_input != state.podcasts.saved_secret;
     let mut body = column![
         text("Podcast Index").size(20).color(palette.text),
         status_badge(&state.podcasts.key_status, palette),
         text_input("API key", &state.podcasts.key_input)
-            .on_input(|value| Message::Podcast(PodcastMessage::KeyChanged(value)))
+            .secure(true)
+            .on_input_maybe(
+                (!env).then_some(|value| Message::Podcast(PodcastMessage::KeyChanged(value)))
+            )
             .padding(8),
         text_input("API secret", &state.podcasts.secret_input)
             .secure(true)
-            .on_input(|value| Message::Podcast(PodcastMessage::SecretChanged(value)))
+            .on_input_maybe(
+                (!env).then_some(|value| Message::Podcast(PodcastMessage::SecretChanged(value)))
+            )
             .padding(8),
     ]
     .spacing(10)
     .width(Length::Fill);
-    if dirty {
-        body = body.push(text("Unsaved changes").size(12).color(palette.muted));
-    }
     body = body.push(
         row![
-            button(text("Save and check").size(13).color(palette.on_accent))
-                .padding([8, 12])
-                .style(theme::primary_button(palette))
-                .on_press(Message::Podcast(PodcastMessage::SaveKeys)),
+            button(
+                text(if env {
+                    "Check connection"
+                } else {
+                    "Save and check"
+                })
+                .size(13)
+                .color(palette.on_accent)
+            )
+            .padding([8, 12])
+            .style(theme::primary_button(palette))
+            .on_press_maybe(
+                (state.podcasts.key_status != KeyStatus::Checking)
+                    .then_some(Message::Podcast(PodcastMessage::SaveKeys))
+            ),
             button(text("Request a key").size(13).color(palette.text))
                 .padding([8, 12])
                 .style(theme::quiet_button(palette))
@@ -124,23 +139,36 @@ fn podcast_index(state: &State, palette: AppPalette) -> Element<'_, Message> {
         ]
         .spacing(8),
     );
-    body = body.push(
-        text("Request a key with your own email. Podcast Index emails the key and secret. Paste them here and press Save and check. Each person has their own key, and they turn away free inboxes such as Gmail.")
-            .size(12)
-            .color(palette.muted),
-    );
-    if podcast::using_environment() {
+    if let Some(warning) = state.podcasts.credential_warning {
+        body = body.push(text(warning.message()).size(12).color(palette.danger));
+    }
+    let help = if env {
+        "Checking the environment credentials. They override the saved pair on this device."
+    } else if dirty && saved {
+        "Your previous credentials stay saved until the new pair passes verification."
+    } else if saved {
+        "Soundkeep uses the system credential store on this device."
+    } else {
+        "Paste the key and secret from your Podcast Index email. Soundkeep verifies them before saving them in the system credential store."
+    };
+    body = body.push(text(help).size(12).color(palette.muted));
+    if saved {
+        let mut actions = row![].spacing(8);
+        if dirty {
+            actions = actions.push(
+                button(text("Check saved credentials").size(13))
+                    .style(theme::quiet_button(palette))
+                    .on_press(Message::Podcast(PodcastMessage::CheckKey)),
+            );
+        }
         body = body.push(
-            text("Using PODCASTINDEX_API_KEY from the environment. That overrides the key saved here.")
-                .size(12)
-                .color(palette.muted),
+            actions.push(
+                button(text("Forget credentials").size(13))
+                    .style(theme::quiet_button(palette))
+                    .on_press(Message::Podcast(PodcastMessage::ForgetKeys)),
+            ),
         );
     }
-    body = body.push(
-        text("Stored in settings.json on this PC.")
-            .size(12)
-            .color(palette.muted),
-    );
     body.into()
 }
 
@@ -184,23 +212,42 @@ fn skip_row<'a>(
     .into()
 }
 
+pub(super) fn connected_color(palette: AppPalette) -> iced::Color {
+    if palette.is_dark {
+        iced::Color::from_rgb8(91, 225, 148)
+    } else {
+        iced::Color::from_rgb8(0, 105, 56)
+    }
+}
+
 fn status_badge(status: &KeyStatus, palette: AppPalette) -> Element<'_, Message> {
     let (label, color, detail) = match status {
-        KeyStatus::Missing => ("No API key", palette.muted, None),
-        KeyStatus::Unchecked => ("Saved, not checked yet", palette.muted, None),
-        KeyStatus::Checking => ("Checking the key...", palette.muted, None),
-        KeyStatus::Valid => ("Connected", palette.accent, None),
-        KeyStatus::Rejected => ("Key rejected by Podcast Index", palette.danger, None),
-        KeyStatus::Unreachable(message) => (
-            "Could not reach Podcast Index",
+        KeyStatus::Missing => ("Not configured", palette.muted, None),
+        KeyStatus::Unchecked | KeyStatus::Checking => ("Verifying", palette.muted, None),
+        KeyStatus::Valid => ("Connected", connected_color(palette), None),
+        KeyStatus::Rejected => (
+            "Connection failed",
             palette.danger,
-            Some(message.as_str()),
+            Some("Podcast Index rejected the key or secret."),
         ),
+        KeyStatus::Unreachable(message) => {
+            ("Connection failed", palette.danger, Some(message.as_str()))
+        }
     };
     let mut column = column![
         row![
-            text("●").size(16).color(color),
-            text(label).size(14).color(palette.text),
+            text(if *status == KeyStatus::Valid {
+                "✓"
+            } else {
+                "●"
+            })
+            .size(18)
+            .color(color),
+            text(label).size(14).color(if *status == KeyStatus::Valid {
+                color
+            } else {
+                palette.text
+            }),
         ]
         .spacing(8)
         .align_y(iced::Alignment::Center)

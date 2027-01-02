@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use iced::Task;
 
 use crate::config;
-use crate::podcast::{FavoritesImportCounts, FavoritesTransfer};
+use crate::podcast::FavoritesTransfer;
 
 use super::{Message, State, Tab};
 
@@ -112,30 +112,7 @@ impl State {
                 return;
             }
         };
-        let mut collection = self.podcasts.collection.clone();
-        let FavoritesImportCounts {
-            added,
-            existing,
-            groups_added,
-        } = collection.import_favorites(transfer);
-        if added > 0 {
-            if !self.commit_collection(collection) {
-                self.favorites_transfer_status = Some(self.status.clone());
-                return;
-            }
-            if self.podcasts.selected.is_none() {
-                self.podcasts.selected = self
-                    .podcasts
-                    .collection
-                    .favorites
-                    .first()
-                    .map(|show| show.feed_url.clone());
-            }
-        }
-        let group_label = if groups_added == 1 { "group" } else { "groups" };
-        self.favorites_transfer_status = Some(format!(
-            "Imported favorites. {added} added, {existing} already present, {groups_added} {group_label} created."
-        ));
+        self.import_metadata(super::saved::LocalImport::Favorites(transfer), None);
     }
 }
 
@@ -209,6 +186,7 @@ mod tests {
             episodes: Vec::new(),
         });
         source.groups.push(FavoriteItem::Group {
+            id: None,
             name: "News".into(),
             collapsed: true,
             shows: vec![url],
@@ -241,6 +219,12 @@ mod tests {
             let _ = update(
                 &mut state,
                 Message::FavoritesImportFinished(Ok(Some(transfer))),
+            );
+            assert!(state.podcasts.collection.favorites.is_empty());
+            assert!(state.saved.dialog.is_some());
+            let _ = update(
+                &mut state,
+                Message::Saved(crate::app::SavedMessage::ConfirmImport),
             );
             assert!(!state.file_dialog_busy());
             let (saved, error) = Collection::load();
@@ -278,6 +262,10 @@ mod tests {
             let _ = update(
                 &mut state,
                 Message::FavoritesImportFinished(Ok(Some(favorites()))),
+            );
+            let _ = update(
+                &mut state,
+                Message::Saved(crate::app::SavedMessage::ConfirmImport),
             );
             assert!(!state.file_dialog_busy());
             assert!(state.podcasts.collection.favorites.is_empty());

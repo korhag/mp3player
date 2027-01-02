@@ -46,6 +46,7 @@ async function request(url, headers, depth = 0) {
   })
   if (stream.statusCode >= 300 && stream.statusCode < 400 && stream.headers.location) {
     stream.destroy()
+    requireThat(!headers.Authorization, 'Unexpected Podcast Index redirect', 502)
     return request(
       new URL(stream.headers.location, url),
       { 'user-agent': headers['user-agent'] },
@@ -70,6 +71,10 @@ export async function podcast({ url, kind, auth }, res, version) {
     for (const h of ['Authorization', 'X-Auth-Key', 'X-Auth-Date']) headers[h] = auth[h]
   }
   const upstream = await request(target, headers)
+  if (kind === 'index' && [401, 403].includes(upstream.statusCode)) {
+    upstream.destroy()
+    requireThat(false, 'Podcast Index rejected the key or secret.', 401)
+  }
   const type = upstream.headers['content-type']?.split(';')[0] || ''
   const length = Number(upstream.headers['content-length'])
   if (

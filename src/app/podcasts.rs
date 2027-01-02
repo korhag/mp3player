@@ -15,6 +15,7 @@ use crate::podcast::{
     self, DragGesture, DragItem, DropSlot, DropTarget, Episode, EpisodeKey, FavoriteItem,
     GroupChange, KeyStatus, PodcastPane, Show,
 };
+use crate::settings::credentials;
 
 use super::Message;
 use super::State;
@@ -23,7 +24,7 @@ use super::State;
 pub enum PodcastMessage {
     QueryChanged(String),
     Search,
-    SearchFinished(Result<Vec<Show>, String>),
+    SearchFinished(u64, Result<Vec<Show>, String>),
     FeedFinished {
         feed_url: String,
         result: Result<Show, String>,
@@ -35,11 +36,17 @@ pub enum PodcastMessage {
     KeyChanged(String),
     SecretChanged(String),
     SaveKeys,
+    ForgetKeys,
     CheckKey,
-    KeyChecked(KeyStatus),
+    KeyChecked {
+        generation: u64,
+        save: bool,
+        status: KeyStatus,
+    },
     OpenSignup,
     LoadOlder(String),
     OlderLoaded {
+        generation: u64,
         feed_url: String,
         result: Result<Vec<Episode>, String>,
     },
@@ -130,10 +137,9 @@ impl State {
                 Task::none()
             }
             PodcastMessage::Search => self.search_or_preview(),
-            PodcastMessage::SearchFinished(result) => {
+            PodcastMessage::SearchFinished(generation, result) => {
                 match result {
                     Ok(shows) => {
-                        self.podcasts.key_status = KeyStatus::Valid;
                         self.status = if shows.is_empty() {
                             "No shows matched that search.".to_string()
                         } else {
@@ -142,7 +148,8 @@ impl State {
                         self.podcasts.results = shows;
                     }
                     Err(error) => {
-                        if error.contains("rejected") {
+                        if self.podcasts.key_generation == generation && error.contains("rejected")
+                        {
                             self.podcasts.key_status = KeyStatus::Rejected;
                         }
                         self.status = error;
@@ -173,15 +180,43 @@ impl State {
             PodcastMessage::RemoveShow(feed_url) => self.remove_show(feed_url),
             PodcastMessage::KeyChanged(key) => {
                 self.podcasts.key_input = key;
+                self.podcasts.key_generation += 1;
+                self.podcasts.key_status = KeyStatus::Missing;
                 Task::none()
             }
             PodcastMessage::SecretChanged(secret) => {
                 self.podcasts.secret_input = secret;
+                self.podcasts.key_generation += 1;
+                self.podcasts.key_status = KeyStatus::Missing;
                 Task::none()
             }
-            PodcastMessage::SaveKeys => self.save_keys(),
-            PodcastMessage::CheckKey => self.start_key_check(),
-            PodcastMessage::KeyChecked(status) => {
+            PodcastMessage::SaveKeys => self.start_key_check(!podcast::using_environment()),
+            PodcastMessage::ForgetKeys => self.forget_keys(),
+            PodcastMessage::CheckKey => {
+                self.podcasts.key_input = self.podcasts.saved_key.clone();
+                self.podcasts.secret_input = self.podcasts.saved_secret.clone();
+                self.start_key_check(false)
+            }
+            PodcastMessage::KeyChecked {
+                generation,
+                save,
+                status,
+            } => {
+                if generation != self.podcasts.key_generation {
+                    return Task::none();
+                }
+                if save && status == KeyStatus::Valid {
+                    let p = &mut self.podcasts;
+                    if let Err(error) = credentials::save(&p.key_input, &p.secret_input) {
+                        p.key_status = KeyStatus::Unreachable(error.into());
+                        return Task::none();
+                    }
+                    p.saved_key = p.key_input.clone();
+                    p.saved_secret = p.secret_input.clone();
+                    if !self.finish_key_change() {
+                        return Task::none();
+                    }
+                }
                 if let KeyStatus::Unreachable(message) = &status {
                     self.status = message.clone();
                 } else if matches!(status, KeyStatus::Rejected) {
@@ -190,6 +225,7 @@ impl State {
                 let connected = matches!(status, KeyStatus::Valid);
                 self.podcasts.key_status = status;
                 if connected {
+                    self.status = "Podcast Index connected.".into();
                     self.start_favorite_refresh()
                 } else {
                     Task::none()
@@ -238,7 +274,11 @@ impl State {
                 Task::none()
             }
             PodcastMessage::LoadOlder(feed_url) => self.load_older(feed_url),
-            PodcastMessage::OlderLoaded { feed_url, result } => self.store_older(feed_url, result),
+            PodcastMessage::OlderLoaded {
+                generation,
+                feed_url,
+                result,
+            } => self.store_older(generation, feed_url, result),
             PodcastMessage::PaneDragged(pane_grid::DragEvent::Dropped { pane, target }) => {
                 podcast::layout::drop_pane(&mut self.podcasts.panes, pane, target);
                 let _ = podcast::save_panes(&self.podcasts.panes);
@@ -489,6 +529,8 @@ impl State {
             return Task::none();
         };
         let show = collection.favorites.remove(index);
+        self.server
+            .removed(&mut collection, format!("fav:{feed_url}"));
         collection.update_saved_sources(&show);
         podcast::forget_show(&mut collection.groups, &feed_url);
         if self.commit_collection(collection) {
@@ -619,23 +661,36 @@ impl State {
         Task::none()
     }
 
-    fn save_keys(&mut self) -> Task<Message> {
-        self.podcasts.key_input = self.podcasts.key_input.trim().to_string();
-        self.podcasts.secret_input = self.podcasts.secret_input.trim().to_string();
-        self.podcasts.saved_key = self.podcasts.key_input.clone();
-        self.podcasts.saved_secret = self.podcasts.secret_input.clone();
-        self.persist();
-        let stored = !self.podcasts.saved_key.is_empty() && !self.podcasts.saved_secret.is_empty();
-        if stored {
-            self.status = "Saved the Podcast Index key.".to_string();
-        } else if podcast::using_environment() {
-            self.status = "Cleared the saved key. The environment key is still in use.".to_string();
-        } else {
-            self.podcasts.key_status = KeyStatus::Missing;
-            self.status = "Removed the Podcast Index key.".to_string();
+    fn finish_key_change(&mut self) -> bool {
+        if self.podcasts.credential_warning == Some(credentials::Warning::MigrationPending)
+            && crate::settings::Settings::load().save().is_err()
+        {
+            self.podcasts.key_status = KeyStatus::Unreachable(
+                "Could not clear the old settings file. Check file permissions and retry.".into(),
+            );
+            return false;
+        }
+        self.podcasts.credential_warning = None;
+        true
+    }
+
+    fn forget_keys(&mut self) -> Task<Message> {
+        let p = &mut self.podcasts;
+        p.key_generation += 1;
+        if let Err(error) = credentials::forget() {
+            p.key_status = KeyStatus::Unreachable(error.into());
             return Task::none();
         }
-        Task::done(Message::Podcast(PodcastMessage::CheckKey))
+        if !self.finish_key_change() {
+            return Task::none();
+        }
+        let p = &mut self.podcasts;
+        p.key_input.clear();
+        p.secret_input.clear();
+        p.saved_key.clear();
+        p.saved_secret.clear();
+        self.status = "Removed the saved Podcast Index credentials.".into();
+        self.start_key_check(false)
     }
 
     // --------------------------------------------------------
@@ -662,16 +717,26 @@ impl State {
         )
     }
 
-    fn start_key_check(&mut self) -> Task<Message> {
-        let Some((key, secret)) =
-            podcast::credentials(&self.podcasts.saved_key, &self.podcasts.saved_secret)
-        else {
-            self.podcasts.key_status = KeyStatus::Missing;
+    fn start_key_check(&mut self, save: bool) -> Task<Message> {
+        let p = &mut self.podcasts;
+        p.key_generation += 1;
+        let generation = p.key_generation;
+        p.key_input = p.key_input.trim().to_owned();
+        p.secret_input = p.secret_input.trim().to_owned();
+        let Some((key, secret)) = podcast::credentials(&p.key_input, &p.secret_input) else {
+            p.key_status = KeyStatus::Missing;
+            if save {
+                self.status = "Enter both the API key and secret.".into();
+            }
             return Task::none();
         };
-        self.podcasts.key_status = KeyStatus::Checking;
-        Task::perform(podcast::check_key(key, secret), |status| {
-            Message::Podcast(PodcastMessage::KeyChecked(status))
+        p.key_status = KeyStatus::Checking;
+        Task::perform(podcast::check_key(key, secret), move |status| {
+            Message::Podcast(PodcastMessage::KeyChecked {
+                generation,
+                save,
+                status,
+            })
         })
     }
 
@@ -688,21 +753,29 @@ impl State {
             return Task::none();
         };
         self.status = "Loading older episodes...".to_string();
+        let generation = self.podcasts.key_generation;
         Task::perform(
             podcast::older_episodes(feed_url.clone(), key, secret),
-            move |result| Message::Podcast(PodcastMessage::OlderLoaded { feed_url, result }),
+            move |result| {
+                Message::Podcast(PodcastMessage::OlderLoaded {
+                    generation,
+                    feed_url,
+                    result,
+                })
+            },
         )
     }
 
     fn store_older(
         &mut self,
+        generation: u64,
         feed_url: String,
         result: Result<Vec<Episode>, String>,
     ) -> Task<Message> {
         let episodes = match result {
             Ok(episodes) => episodes,
             Err(error) => {
-                if error.contains("rejected") {
+                if self.podcasts.key_generation == generation && error.contains("rejected") {
                     self.podcasts.key_status = KeyStatus::Rejected;
                 }
                 self.status = error;
@@ -717,7 +790,6 @@ impl State {
         show.episodes = podcast::merge_episodes(&show.episodes, &episodes);
         let added = show.episodes.len().saturating_sub(before);
         self.podcasts.older_loaded.insert(feed_url);
-        self.podcasts.key_status = KeyStatus::Valid;
         if self.remember_collection() {
             self.status = if added == 0 {
                 "Podcast Index has no older episodes for this show.".to_string()
@@ -738,8 +810,9 @@ impl State {
         };
         let query = self.podcasts.query.clone();
         self.status = format!("Searching for \"{query}\"...").to_string();
-        Task::perform(podcast::search(query, key, secret), |result| {
-            Message::Podcast(PodcastMessage::SearchFinished(result))
+        let generation = self.podcasts.key_generation;
+        Task::perform(podcast::search(query, key, secret), move |result| {
+            Message::Podcast(PodcastMessage::SearchFinished(generation, result))
         })
     }
 
@@ -1092,6 +1165,42 @@ fn track_for(show: &Show, episode: &Episode) -> Track {
         &episode.audio_url,
         episode.duration(),
     )
+}
+
+#[cfg(test)]
+#[test]
+fn failed_or_stale_verification_cannot_replace_saved_credentials() {
+    crate::config::with_test_data(|_| {
+        let mut state = State::from_settings(&crate::settings::Settings::default());
+        state.podcasts.saved_key = "old".into();
+        state.podcasts.saved_secret = "old-secret".into();
+        let _ = state.podcast(PodcastMessage::KeyChanged("new".into()));
+        let _ = state.podcast(PodcastMessage::SecretChanged("new-secret".into()));
+        let generation = state.podcasts.key_generation;
+        let _ = state.podcast(PodcastMessage::KeyChecked {
+            generation,
+            save: true,
+            status: KeyStatus::Rejected,
+        });
+        assert_eq!(state.podcasts.key_status, KeyStatus::Rejected);
+        assert_eq!(state.podcasts.saved_key, "old");
+        assert_eq!(state.podcasts.saved_secret, "old-secret");
+        let _ = state.podcast(PodcastMessage::KeyChanged("edited".into()));
+        let _ = state.podcast(PodcastMessage::KeyChecked {
+            generation,
+            save: true,
+            status: KeyStatus::Valid,
+        });
+        assert_eq!(state.podcasts.key_status, KeyStatus::Missing);
+        assert_eq!(state.podcasts.saved_key, "old");
+        let _ = state.podcast(PodcastMessage::ForgetKeys);
+        let _ = state.podcast(PodcastMessage::KeyChecked {
+            generation,
+            save: true,
+            status: KeyStatus::Valid,
+        });
+        assert!(state.podcasts.saved_key.is_empty() && state.podcasts.saved_secret.is_empty());
+    });
 }
 
 #[cfg(test)]

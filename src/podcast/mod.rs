@@ -139,6 +139,8 @@ pub struct PodcastState {
     pub saved_key: String,
     pub saved_secret: String,
     pub key_status: KeyStatus,
+    pub key_generation: u64,
+    pub credential_warning: Option<crate::settings::credentials::Warning>,
     pub older_loaded: HashSet<String>,
     /// Download fraction, keyed by feed URL and episode guid.
     pub progress: HashMap<String, f32>,
@@ -188,6 +190,8 @@ impl PodcastState {
             saved_key: stored_key,
             saved_secret: stored_secret,
             key_status,
+            key_generation: 0,
+            credential_warning: None,
             older_loaded: HashSet::new(),
             progress: HashMap::new(),
             listening: load_listening(),

@@ -20,11 +20,15 @@ import {
 import {
   build,
   check,
+  automatic,
+  closeReview,
+  confirmSync,
+  restoreBackup,
+  reviewSync,
   count,
-  credentials,
+  useStore,
   flush,
   navigate,
-  request,
   save,
   state,
   themes,
@@ -33,10 +37,12 @@ import {
   worker,
 } from './data'
 import { bytes, Hero, useSheet } from './common'
-import { index } from './podcasts'
+import { verifyPodcast, forgetPodcast } from './podcasts'
 import { Transfer } from './saved'
 import { checkpoint } from './player'
 import { usePlaybackEvents } from './playbackEvents'
+import { ReviewChanges } from './review'
+import type { Direction } from './sync'
 
 export function Badge() {
   const { checked, connected, checking } = state
@@ -59,11 +65,29 @@ export function Badge() {
       <Icon size={14} className={checking && !checked ? 'spin' : ''} />
       {label}
       {!!count() && <b>{count()}</b>}
-      {state.syncError && <b>!</b>}
+      {(state.syncError || !!state.reviewCount) && <b>!</b>}
     </button>
   )
 }
 function Connection() {
+  const sheet = useSheet()
+  const start = async (mode: Direction) => {
+    try {
+      const review = await reviewSync(mode)
+      sheet(<ReviewChanges
+        title={{ sync: 'Sync with Server', import: 'Import from Server', export: 'Export to Server' }[mode]}
+        preview={review.preview}
+        detail={review.reconnect ? 'The server library changed. Applying this full comparison will reconnect this device.' :
+          mode === 'sync' ? 'Only metadata moves between this device and the server.' :
+          (mode === 'import' ? 'Merge all podcast metadata into this device.' : 'Merge all podcast metadata into the server.') +
+          (state.automatic ? ' Automatic two-way sync resumes afterward.' : '')}
+        apply={(choices) => confirmSync(review, choices)}
+        close={closeReview}
+      />)
+    } catch (err) {
+      toast(err)
+    }
+  }
   return (
     <>
       <h2>Private server</h2>
@@ -80,19 +104,45 @@ function Connection() {
         <span>Pending changes</span>
         <b>{count()}</b>
       </div>
-      <div className="flex">
-        <span>Offline setup</span>
-        <small>{state.offlineReady ? 'Ready' : 'Connect and retry'}</small>
-      </div>
+      {state.reviewCount > 0 && <p className="accent">{state.reviewCount} pending review</p>}
+      {(state.syncPhase || state.syncOutcome) && <p role="status">{state.syncPhase || state.syncOutcome}</p>}
       {state.syncError && (
         <p role="alert" className="danger">
           {state.syncError}
         </p>
       )}
-      <button className="sub wide" disabled={state.checking} onClick={check}>
+      <button className="primary wide" disabled={state.checking} onClick={() => start('sync')}>
         <RefreshCw className={state.checking ? 'spin' : ''} size={16} />
-        {state.checking ? 'Checking…' : 'Sync and check for updates'}
+        Sync Now
       </button>
+      <button className="action" role="switch" aria-checked={state.automatic}
+        disabled={state.checking} onClick={() => automatic(!state.automatic).catch(toast)}>
+        Automatic sync <span className="right accent">{state.automatic ? 'On' : 'Paused'}</span>
+      </button>
+      <details>
+        <summary>Transfer or restore metadata</summary>
+        <small>Entire podcast library. Audio and credentials stay on this device.</small>
+        <button className="action" disabled={state.checking} onClick={() => start('export')}>
+          Export to Server
+        </button>
+        <button className="action" disabled={state.checking} onClick={() => start('import')}>
+          Import from Server
+        </button>
+        {state.backups.map((date) => (
+          <button className="action" key={date} disabled={state.checking}
+            onClick={() => {
+              if (confirm('Restore this device’s metadata and pending edits from ' + new Date(date).toLocaleString() +
+                '? Current metadata will be backed up first. Automatic sync will pause.'))
+                restoreBackup(date).catch(toast)
+            }}>
+            Restore metadata <small className="right">{new Date(date).toLocaleString()}</small>
+          </button>
+        ))}
+      </details>
+      <div className="flex">
+        <span>Offline setup</span>
+        <small>{state.offlineReady ? 'Ready' : 'Connect and retry'}</small>
+      </div>
     </>
   )
 }
@@ -137,50 +187,59 @@ export function Release() {
           Restore previous version
         </button>
       )}
+      <button className="action" disabled={state.checking} onClick={check}>
+        Check for updates
+      </button>
       <Connection />
     </>
   )
 }
+function PodcastStatus({ draft = false }: { draft?: boolean }) {
+  const label = draft && state.podcastStatus === 'Connected' ? 'Not configured' : state.podcastStatus
+  const connected = label === 'Connected'
+  const green = themes[state.prefs.theme].dark ? '#5be194' : '#006938'
+  return (
+    <span
+      role="status"
+      style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: connected ? green : 'inherit' }}
+    >
+      {connected && <Check size={17} strokeWidth={3} aria-hidden="true" />}
+      {label === 'Verifying' && <LoaderCircle size={16} className="spin" aria-hidden="true" />}
+      {label}
+    </span>
+  )
+}
 function Pair() {
+  useStore()
   const [code, C] = useState(''),
     [key, K] = useState(''),
     [secret, S] = useState(''),
-    [busy, B] = useState(false),
-    [result, R] = useState('')
+    busy = state.podcastStatus === 'Verifying',
+    draft = Boolean(code || key || secret)
+  function clear() {
+    K('')
+    S('')
+    C('')
+  }
   async function connect(from: 'pair' | 'manual' | 'test') {
-    B(true)
-    R('')
-    try {
-      const keys =
-        from === 'pair'
-          ? await (await request('pair', { code: code.trim() })).json()
-          : from === 'manual'
-            ? { apiKey: key.trim(), secret: secret.trim() }
-            : state.credentials
-      if (!keys?.apiKey || !keys?.secret) throw Error('Enter the API key and secret.')
-      if (from !== 'test') {
-        await credentials(keys)
-        K('')
-        S('')
-        C('')
-      }
-      await index('stats/current')
-      R('Podcast Index connected')
-    } catch (err) {
-      R((err as Error).message)
-    } finally {
-      B(false)
-    }
+    const candidate = from === 'pair' ? code.trim() : from === 'manual'
+      ? { apiKey: key.trim(), secret: secret.trim() } : undefined
+    if (await verifyPodcast(candidate)) clear()
   }
   return (
     <>
       <h2>Podcast Index</h2>
+      <PodcastStatus draft={draft} />
+      {state.podcastDetail && <p>{state.podcastDetail}</p>}
+      {draft && state.credentials && <p>Your saved credentials stay in place until a new pair passes verification.</p>}
       <p>
         On your computer, go to Settings → Server → Share Podcast Index credentials. Enter the code here
         within five minutes.
       </p>
       <input
         aria-label="Pairing code"
+        type="password"
+        disabled={busy}
         placeholder="8-digit pairing code"
         inputMode="numeric"
         maxLength={8}
@@ -193,6 +252,8 @@ function Pair() {
       <details>
         <summary>Enter credentials manually</summary>
         <input
+          type="password"
+          disabled={busy}
           autoComplete="off"
           placeholder="API key"
           value={key}
@@ -200,12 +261,13 @@ function Pair() {
         />
         <input
           type="password"
+          disabled={busy}
           autoComplete="off"
           placeholder="API secret"
           value={secret}
           onChange={(e) => S(e.target.value)}
         />
-        <button className="sub" disabled={busy} onClick={() => connect('manual')}>
+        <button className="sub" disabled={busy || !key.trim() || !secret.trim()} onClick={() => connect('manual')}>
           Save and check
         </button>
       </details>
@@ -215,19 +277,19 @@ function Pair() {
             Check saved credentials
           </button>
           <button
-            className="action danger"
+            className="sub"
+            disabled={busy}
             onClick={() => {
-              if (confirm('Remove Podcast Index credentials from this device?'))
-                credentials(null)
-                  .then(() => R('Removed'))
-                  .catch(toast)
+              if (confirm('Remove Podcast Index credentials from this device?')) {
+                clear()
+                void forgetPodcast()
+              }
             }}
           >
             Forget credentials
           </button>
         </>
       )}
-      <p role="status">{busy ? 'Checking…' : result}</p>
     </>
   )
 }
@@ -423,9 +485,12 @@ export function Settings() {
         {button(Activity, 'Playback events', '', () => sheet(<PlaybackEvents />))}
       </section>
       <section className="panel">
-        {button(KeyRound, 'Podcast Index', state.credentials ? 'Paired' : 'Set up', () =>
-          sheet(<Pair />),
-        )}
+        <button className="action" onClick={() => sheet(<Pair />)}>
+          <KeyRound />
+          Podcast Index
+          <small className="right"><PodcastStatus /></small>
+          <ChevronRight size={16} />
+        </button>
         {button(HardDrive, 'Downloads', Object.keys(state.downloads).length + ' files', () =>
           sheet(<Storage />),
         )}

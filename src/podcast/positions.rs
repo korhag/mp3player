@@ -24,6 +24,9 @@ pub struct Listening {
     pub positions: HashMap<String, f32>,
     #[serde(default)]
     pub played: HashSet<String>,
+    /// Explicitly marked unfinished. A missing entry is not a remote reset.
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pub unplayed: HashSet<String>,
 }
 
 pub fn load_listening() -> Listening {
@@ -46,7 +49,11 @@ fn save_to(path: &Path, listening: &Listening) -> std::io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_string_pretty(listening).map_err(std::io::Error::other)?;
-    fs::write(path, json)
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    std::io::Write::write_all(&mut temp, json.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(())
 }
 
 // ------------------------------------------------------------
@@ -86,6 +93,7 @@ pub fn note_listen(listening: &mut Listening, url: &str, position: Duration, tot
         && secs >= 1.0
         && total.as_secs_f32() - secs <= config::RESUME_FINISHED_MARGIN.as_secs_f32();
     if finished {
+        listening.unplayed.remove(url);
         listening.positions.remove(url);
         listening.played.insert(url.to_string());
         return;
@@ -95,6 +103,7 @@ pub fn note_listen(listening: &mut Listening, url: &str, position: Duration, tot
         return;
     }
     listening.positions.insert(url.to_string(), secs);
+    listening.unplayed.remove(url);
     listening.played.remove(url);
 }
 
@@ -132,10 +141,12 @@ pub fn mark_played(listening: &mut Listening, url: &str, played: bool) {
         return;
     }
     if played {
+        listening.unplayed.remove(url);
         listening.positions.remove(url);
         listening.played.insert(url.to_string());
     } else {
         listening.played.remove(url);
+        listening.unplayed.insert(url.to_string());
     }
 }
 

@@ -405,6 +405,30 @@ pub(super) fn dialog<'a>(state: &'a State, palette: AppPalette) -> Element<'a, M
     let mut body = column![].spacing(10).width(Length::Fill);
     let cancel = || action("Cancel", Some(SavedMessage::CancelDialog), palette);
     match dialog {
+        SavedDialog::Import {
+            summary, conflicts, ..
+        } => {
+            body = body
+                .push(title("Import JSON", palette))
+                .push(text(summary).size(14));
+            if !conflicts.is_empty() {
+                let values = conflicts.iter().fold(column![].spacing(8), |items, value| {
+                    items.push(text(value).size(13).wrapping(Wrapping::WordOrGlyph))
+                });
+                body = body
+                    .push(text("Both versions of these edits will be kept.").size(13))
+                    .push(container(iced::widget::scrollable(values)).max_height(180));
+            }
+            body = body
+                .push(text("Soundkeep will back up your metadata first.").size(13))
+                .push(
+                    row![
+                        primary("Import", Some(SavedMessage::ConfirmImport), palette),
+                        cancel()
+                    ]
+                    .spacing(6),
+                );
+        }
         SavedDialog::ListPicker { items, name } => {
             body = body.push(title(
                 if items.is_empty() {

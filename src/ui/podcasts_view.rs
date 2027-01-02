@@ -231,12 +231,17 @@ pub fn drag_ghost(state: &State, palette: AppPalette) -> Element<'_, Message> {
 
 fn key_line(state: &State, palette: AppPalette) -> Element<'_, Message> {
     let (label, color) = match &state.podcasts.key_status {
-        podcast::KeyStatus::Valid => ("Podcast Index connected", palette.accent),
-        podcast::KeyStatus::Missing => ("No API key", palette.muted),
-        podcast::KeyStatus::Unchecked => ("API key saved, not checked yet", palette.muted),
-        podcast::KeyStatus::Checking => ("Checking the API key...", palette.muted),
-        podcast::KeyStatus::Rejected => ("API key rejected", palette.danger),
-        podcast::KeyStatus::Unreachable(_) => ("Could not reach Podcast Index", palette.danger),
+        podcast::KeyStatus::Valid => (
+            "✓ Connected",
+            super::settings_view::connected_color(palette),
+        ),
+        podcast::KeyStatus::Missing => ("Not configured", palette.muted),
+        podcast::KeyStatus::Unchecked | podcast::KeyStatus::Checking => {
+            ("Verifying", palette.muted)
+        }
+        podcast::KeyStatus::Rejected | podcast::KeyStatus::Unreachable(_) => {
+            ("Connection failed", palette.danger)
+        }
     };
     let label = text(label).size(13).color(color);
     if matches!(
@@ -295,6 +300,7 @@ fn favorite_list(state: &State, palette: AppPalette) -> Element<'_, Message> {
                 name,
                 collapsed,
                 shows,
+                ..
             } => {
                 list = list.push(group_header(
                     state,

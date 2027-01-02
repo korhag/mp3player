@@ -32,6 +32,11 @@ pub fn view(state: &State, palette: AppPalette) -> Element<'_, Message> {
             .size(12)
             .color(palette.muted)
             .width(Length::Fill),
+        state.sync_notice().map(|message| {
+            button(text(message).size(12))
+                .style(theme::quiet_button(palette))
+                .on_press(Message::SetSettingsTab(crate::app::SettingsTab::Server))
+        }),
         tooltip(
             version_control,
             text("Soundkeep updates").size(12),

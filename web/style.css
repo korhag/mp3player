@@ -943,6 +943,26 @@ dialog::backdrop {
 .sheet progress {
   width: 100%;
 }
+.sync-review .decision {
+  padding: 18px 0 8px;
+  border-top: 1px solid var(--line);
+  margin-top: 16px;
+}
+.sync-review .decision p {
+  white-space: pre-wrap;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.sync-review .decision .flex {
+  flex-wrap: wrap;
+}
+.sync-review .decision .sub {
+  flex: 1 1 94px;
+  padding: 8px;
+}
+.sync-review .sub[aria-pressed='true'] {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
 .note {
   white-space: pre-wrap;
 }

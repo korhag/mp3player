@@ -1,15 +1,18 @@
+mod flow;
 mod music;
+mod recovery;
 mod sync;
 mod upload;
+mod view;
 
 use super::{Message, State};
 use crate::{
     config, podcast,
     theme::{self, AppPalette},
 };
-use iced::widget::{button, column, image, row, text, text_input};
+use flow::{Outcome, Prepared, Review};
+use iced::widget::{button, image, text};
 use iced::{Element, Task};
-use music::Music;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -20,7 +23,7 @@ use std::{
     },
     time::Duration,
 };
-use sync::{Rows, Snapshot};
+use sync::{Mode, Snapshot};
 
 #[derive(Default)]
 pub(crate) struct Connection {
@@ -32,6 +35,12 @@ pub(crate) struct Connection {
     uploading: Option<Arc<Progress>>,
     status: String,
     qr: Option<image::Handle>,
+    review: Option<Review>,
+    backups: Vec<(u8, u64)>,
+    restoring: Option<u8>,
+    connected: bool,
+    pending_local: usize,
+    summary: String,
 }
 
 #[derive(Default)]
@@ -55,6 +64,17 @@ fn write(snapshot: &Snapshot) -> std::io::Result<()> {
     Ok(())
 }
 impl Connection {
+    pub(crate) fn removed_playlist(&self, library: &mut podcast::Collection, name: &str) -> bool {
+        if let Some(key) = self.saved.music.playlist_key(name) {
+            self.removed(library, key);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn dialog_open(&self) -> bool {
+        self.restoring.is_some() || self.review.as_ref().is_some_and(|r| !r.prepared.automatic)
+    }
     pub(crate) fn playlists(&self) -> impl Iterator<Item = (&str, &str)> {
         self.saved.rows.iter().filter_map(|(key, v)| {
             key.starts_with("playlist:")
@@ -64,6 +84,14 @@ impl Connection {
     pub(crate) fn enabled(&self) -> bool {
         valid(&self.saved.url)
     }
+    pub(super) fn removed(&self, c: &mut podcast::Collection, key: String) {
+        if self.enabled() {
+            c.sync_removals
+                .entry(self.saved.url.clone())
+                .or_default()
+                .insert(key);
+        }
+    }
     pub(crate) fn load() -> Self {
         let saved: Snapshot = fs::read(path())
             .ok()
@@ -71,6 +99,7 @@ impl Connection {
             .unwrap_or_default();
         Self {
             input: saved.url.clone(),
+            backups: recovery::recent(),
             saved,
             ..Default::default()
         }
@@ -86,19 +115,21 @@ pub enum ServerMessage {
     Poll,
     Share,
     Play(String),
-    Synced(Result<Arc<SyncResponse>, String>),
+    Start(Mode),
+    Prepared(Result<Arc<Prepared>, String>),
+    Commit(String),
+    Applied(Result<Arc<Outcome>, String>),
+    Choose(String, String),
+    All(bool),
+    Confirm(bool),
+    Later,
+    Pause(bool),
+    Restore(u8),
+    ConfirmRestore,
     Shared(Result<String, String>),
     Upload,
     Cancel,
     Uploaded(Result<String, String>),
-}
-
-#[derive(Debug)]
-pub struct SyncResponse {
-    sent: Rows,
-    music: Music,
-    reply: Value,
-    qr: Option<Vec<u8>>,
 }
 
 fn valid(url: &str) -> bool {
@@ -154,31 +185,47 @@ impl State {
             Url(value) => s.input = value,
             CopyLink => return iced::clipboard::write(format!("{url}/")),
             Connect => {
+                if s.busy || s.review.is_some() || s.restoring.is_some() {
+                    return Task::none();
+                }
                 let input = s.input.trim().trim_end_matches('/').to_owned();
                 if !valid(&input) {
                     s.status = "Enter the HTTPS Tailscale address including the port.".into();
                     return Task::none();
                 }
                 if input != url {
-                    s.saved = Snapshot {
+                    if s.saved.flight.is_some() {
+                        s.status =
+                            "Finish retrying the previous sync before changing servers.".into();
+                        return Task::none();
+                    }
+                    let saved = Snapshot {
                         url: input,
+                        first_review: true,
                         ..Default::default()
                     };
-                    if let Err(err) = write(&s.saved) {
+                    if let Err(err) = write(&saved) {
                         s.status = err.to_string();
                         return Task::none();
                     }
+                    s.saved = saved;
+                    s.connected = false;
                     s.qr = None;
                     s.code.clear();
                 }
-                return self.server_message(Poll);
+                return self.prepare_sync(Mode::Sync, false);
             }
             Disconnect => {
-                if s.busy || s.uploading.is_some() || s.pairing {
+                if s.busy
+                    || s.uploading.is_some()
+                    || s.pairing
+                    || s.review.is_some()
+                    || s.saved.flight.is_some()
+                {
                     return Task::none();
                 }
                 match write(&Snapshot::default()) {
-                    Ok(()) => *s = Connection::default(),
+                    Ok(()) => *s = Connection::load(),
                     Err(e) => s.status = e.to_string(),
                 }
             }
@@ -192,91 +239,54 @@ impl State {
                     }
                 }
             }
-            Poll => {
-                if !s.enabled() || s.busy || self.podcasts.collection_error.is_some() {
-                    return Task::none();
+            Poll => return self.prepare_sync(Mode::Sync, true),
+            Start(mode) => return self.prepare_sync(mode, false),
+            Prepared(result) => return self.show_preview(result),
+            Commit(batch) => return self.commit_sync(&batch),
+            Applied(result) => return self.finish_sync(result),
+            All(value) => {
+                if let Some(r) = &mut s.review {
+                    r.all = value;
                 }
-                let mut now = sync::portable(&self.podcasts.collection, &self.podcasts.listening);
-                let mut saved = s.saved.clone();
-                let needs_qr = s.qr.is_none();
-                s.busy = true;
-                return run(
-                    move || {
-                        saved.music.prepare(&url, &saved.rows, &mut now)?;
-                        let body = sync::payload(&saved, &now);
-                        let c = client()?;
-                        let result = send(c.post(format!("{url}/api/v1/sync")).json(&body))?;
-                        let qr = if needs_qr {
-                            c.get(format!("{url}/api/v1/install.png"))
-                                .send()
-                                .ok()
-                                .filter(|r| r.status().is_success())
-                                .and_then(|r| r.bytes().ok())
-                                .map(|b| b.to_vec())
-                        } else {
-                            None
-                        };
-                        Ok(Arc::new(SyncResponse {
-                            sent: now,
-                            reply: result,
-                            qr,
-                            music: saved.music,
-                        }))
-                    },
-                    Synced,
-                );
             }
-            Synced(result) => {
-                s.busy = false;
-                s.status = match result.and_then(|result| {
-                    let SyncResponse {
-                        sent,
-                        reply: value,
-                        qr,
-                        music,
-                    } = result.as_ref();
-                    if let Some(bytes) = qr {
-                        s.qr = Some(image::Handle::from_bytes(bytes.clone()));
+            Confirm(value) => {
+                if let Some(r) = &mut s.review {
+                    r.confirm = value;
+                }
+            }
+            Choose(id, choice) => {
+                if let Some(r) = &mut s.review {
+                    r.choose(&id, &choice);
+                }
+            }
+            Later => {
+                s.review = None;
+                s.restoring = None;
+                s.status = "Review closed. No changes applied.".into();
+            }
+            Pause(paused) if !s.busy && s.review.is_none() => {
+                let mut next = s.saved.clone();
+                next.paused = paused;
+                if let Err(error) = write(&next) {
+                    s.status = error.to_string();
+                } else {
+                    s.saved = next;
+                    if !paused {
+                        return self.prepare_sync(Mode::Sync, true);
                     }
-                    if value["rev"].as_u64() != Some(s.saved.rev)
-                        || sent != &s.saved.rows
-                        || !path().exists()
-                        || music != &s.saved.music
-                    {
-                        let (collection, listening, rows, rev) = sync::merged(
-                            &self.podcasts.collection,
-                            &self.podcasts.listening,
-                            sent,
-                            value,
-                        )?;
-                        let next = Snapshot {
-                            url,
-                            rev,
-                            rows,
-                            music: music.clone(),
-                        };
-                        collection
-                            .save()
-                            .and_then(|_| podcast::save_listening(&listening))
-                            .map_err(|e| e.to_string())?;
-                        self.podcasts.collection = collection;
-                        self.podcasts.listening = listening;
-                        if self.podcasts.selected.is_none() {
-                            self.podcasts.selected = self
-                                .podcasts
-                                .collection
-                                .favorites
-                                .first()
-                                .map(|f| f.feed_url.clone());
-                        }
-                        write(&next).map_err(|e| e.to_string())?;
-                        s.saved = next;
-                    }
-                    Ok(())
-                }) {
-                    Ok(()) => format!("Connected · Synced · Revision {}", s.saved.rev),
-                    Err(e) => e,
-                };
+                }
+            }
+            Restore(slot)
+                if !s.busy && s.review.is_none() && s.backups.iter().any(|(id, _)| *id == slot) =>
+            {
+                s.restoring = Some(slot);
+            }
+            ConfirmRestore => {
+                if let Some(slot) = s.restoring.take()
+                    && let Err(error) = self.restore_metadata(slot)
+                {
+                    self.server.status = error;
+                }
             }
             Share if s.enabled() && !s.pairing => {
                 if let Some((api_key, secret)) =
@@ -354,34 +364,5 @@ impl State {
             .on_press(Message::Server(action))
             .style(theme::quiet_button(p))
             .into()
-    }
-    pub(crate) fn server_view(&self, p: AppPalette) -> Element<'_, Message> {
-        use ServerMessage::*;
-        let s = &self.server;
-        let mut view=column![text("Private server").size(20),
-            text("Connect with Tailscale to share podcasts, progress and music playlists. Your music stays on this computer until you choose an upload.").size(13),
-            text_input("https://server.tailnet.ts.net:8443",&s.input).padding(8).on_input(|v|Message::Server(Url(v))),
-            row![button(text(if s.busy{"Syncing…"}else if s.enabled(){"Connect & sync"}else{"Connect"}).size(13))
-                .on_press_maybe((!s.busy&&s.uploading.is_none()&&!s.pairing).then_some(Message::Server(Connect))).style(theme::primary_button(p)),
-                button(text("Disconnect").size(13)).on_press_maybe((s.enabled()&&!s.busy&&!s.pairing&&s.uploading.is_none()).then_some(Message::Server(Disconnect))).style(theme::quiet_button(p))].spacing(8),
-            text(&s.status).size(13)].spacing(10);
-        if s.enabled() {
-            view = view.push(
-                row![
-                    text(&s.saved.url).size(14),
-                    button("Copy link")
-                        .on_press(Message::Server(CopyLink))
-                        .style(theme::quiet_button(p))
-                ]
-                .spacing(8),
-            );
-            if let Some(qr) = &s.qr {
-                view = view.push(image(qr.clone()).width(150).height(150));
-            }
-            view=view.push(text("Open in Safari → Share → Add to Home Screen. Launch the installed app before pairing.").size(13))
-                .push(button(text("Share Podcast Index credentials").size(13)).on_press_maybe((!s.pairing).then_some(Message::Server(Share))).style(theme::secondary_button(p)))
-                .push(text(&s.code).size(13)).push(self.upload_button(p));
-        }
-        view.into()
     }
 }

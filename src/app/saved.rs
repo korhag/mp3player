@@ -89,6 +89,7 @@ pub enum SavedMessage {
     Transfer(TransferAction),
     TransferFinished(Result<Option<String>, String>),
     ImportFinished(Result<Option<Box<Transfer>>, String>),
+    ConfirmImport,
     CancelDialog,
 }
 
@@ -105,7 +106,17 @@ pub(crate) struct SavedState {
     pub mp3_busy: bool,
 }
 
+pub(crate) enum LocalImport {
+    Saved(Box<Transfer>),
+    Favorites(crate::podcast::FavoritesTransfer),
+}
+
 pub(crate) enum Dialog {
+    Import {
+        input: LocalImport,
+        summary: String,
+        conflicts: Vec<String>,
+    },
     ListPicker {
         items: Vec<Item>,
         name: String,
@@ -314,9 +325,19 @@ impl State {
             SavedMessage::ImportFinished(result) => {
                 self.saved.transfer_busy = false;
                 match result {
-                    Ok(Some(transfer)) => self.import_saved(*transfer),
+                    Ok(Some(transfer)) => self.import_metadata(LocalImport::Saved(transfer), None),
                     Ok(None) => {}
                     Err(error) => self.status = error,
+                }
+            }
+            SavedMessage::ConfirmImport => {
+                if let Some(Dialog::Import {
+                    input,
+                    summary,
+                    conflicts,
+                }) = self.saved.dialog.take()
+                {
+                    self.import_metadata(input, Some((summary, conflicts)));
                 }
             }
             SavedMessage::CancelDialog => self.saved.dialog = None,
@@ -377,6 +398,10 @@ impl State {
         };
         let status = if collection.episode_favorites.contains(&key) {
             collection.episode_favorites.retain(|saved| saved != &key);
+            self.server.removed(
+                &mut collection,
+                format!("star:{}", serde_json::json!([key.feed_url, key.guid])),
+            );
             collection.prune_sources();
             "Removed the episode from favorites."
         } else {
@@ -555,8 +580,22 @@ impl State {
                 removed.insert(Item::Note(id));
                 collection.items.notes.retain(|note| note.id != id);
             }
-            DeleteSaved::List(id) => collection.items.lists.retain(|list| list.id != id),
+            DeleteSaved::List(id) => {
+                self.server.removed(&mut collection, format!("list:{id}"));
+                collection.items.lists.retain(|list| list.id != id);
+            }
         }
+        for item in &removed {
+            let key = match item {
+                Item::Clip(id) => format!("clip:{id}"),
+                Item::Note(id) => format!("note:{id}"),
+                _ => continue,
+            };
+            self.server.removed(&mut collection, key);
+        }
+        collection
+            .imported_items
+            .retain(|item| !removed.contains(item));
         for list in &mut collection.items.lists {
             list.members.retain(|item| !removed.contains(item));
         }
@@ -661,10 +700,62 @@ impl State {
         )
     }
 
-    fn import_saved(&mut self, transfer: Transfer) {
+    // Recompute on confirmation so a download or sync that finished while
+    // the dialog was open cannot be overwritten by an old library clone.
+    pub(super) fn import_metadata(
+        &mut self,
+        input: LocalImport,
+        confirmed: Option<(String, Vec<String>)>,
+    ) {
         let mut collection = self.podcasts.collection.clone();
-        let counts = collection.import(transfer);
-        if self.commit_collection(collection) {
+        let (summary, conflicts, changed, status) = match &input {
+            LocalImport::Saved(transfer) => {
+                let conflicts = collection.conflicts(transfer);
+                let counts = collection.import((**transfer).clone());
+                (
+                    format!(
+                        "{} to add · {} to update · {} already present",
+                        counts.added, counts.updated, counts.existing
+                    ),
+                    conflicts,
+                    counts.added + counts.updated > 0,
+                    merge_status("Imported", counts),
+                )
+            }
+            LocalImport::Favorites(transfer) => {
+                let counts: crate::podcast::FavoritesImportCounts =
+                    collection.import_favorites(transfer.clone());
+                (
+                    format!(
+                        "{} shows and {} groups to add · {} already present. Existing shows stay in their current groups.",
+                        counts.added, counts.groups_added, counts.existing
+                    ),
+                    Vec::new(),
+                    counts.added > 0,
+                    format!(
+                        "Imported favorites. {} added, {} already present, {} groups created.",
+                        counts.added, counts.existing, counts.groups_added
+                    ),
+                )
+            }
+        };
+        if changed
+            && !confirmed.is_some_and(|(shown, notes)| shown == summary && notes == conflicts)
+        {
+            self.open_saved_dialog(Dialog::Import {
+                input,
+                summary,
+                conflicts,
+            });
+            return;
+        }
+        let outcome = if !changed {
+            status
+        } else if let Err(error) = self.backup_metadata() {
+            error
+        } else if !self.commit_collection(collection) {
+            self.status.clone()
+        } else {
             if self.podcasts.selected.is_none() {
                 self.podcasts.selected = self
                     .podcasts
@@ -673,7 +764,11 @@ impl State {
                     .first()
                     .map(|show| show.feed_url.clone());
             }
-            self.status = merge_status("Imported", counts);
+            status
+        };
+        match input {
+            LocalImport::Saved(_) => self.status = outcome,
+            LocalImport::Favorites(_) => self.favorites_transfer_status = Some(outcome),
         }
     }
 

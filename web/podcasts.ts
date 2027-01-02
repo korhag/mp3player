@@ -1,4 +1,4 @@
-import { edit, episodeId, get, request, save, show, state, type Show } from './data'
+import { credentials, edit, episodeId, get, notify, request, save, show, state, type Credentials, type Show } from './data'
 
 function safeUrl(raw: string | undefined | null, base?: string) {
   if (!raw) return ''
@@ -21,21 +21,95 @@ export async function remote(
     const res = await fetch(url, {
       headers: auth,
       credentials: 'omit',
+      cache: auth ? 'no-store' : 'default',
       redirect: auth ? 'error' : 'follow',
       signal: signal || AbortSignal.timeout(15000),
     })
     if (res.ok && res.body) return res
     if ((res.status === 401 || res.status === 403) && kind === 'index')
-      throw Error('Check Podcast Index credentials')
+      throw Error(rejected)
   } catch (err) {
     if (signal?.aborted) throw err
-    if ((err as Error).message.includes('credentials')) throw err
+    if ((err as Error).message === rejected) throw err
   }
   if (state.connected) return request('podcast', { url, kind, auth }, 25000, signal)
   throw Error('Host unavailable. Retry with Tailscale or import the file.')
 }
-export async function index(path: string, params: Record<string, string> = {}) {
-  const keys = state.credentials
+const rejected = 'Podcast Index rejected the key or secret.'
+const unavailable = 'Could not reach Podcast Index. Check your connection and retry.'
+let generation = 0
+function status(value: typeof state.podcastStatus, detail = '') {
+  state.podcastStatus = value
+  state.podcastDetail = detail
+  notify()
+}
+
+// Verification is independent of Tailscale. A new pair only replaces the
+// encrypted local copy once the signed API call has actually succeeded.
+export async function verifyPodcast(candidate?: Credentials | string) {
+  if (state.podcastStatus === 'Verifying' || (!candidate && !state.credentials)) return false
+  const id = ++generation
+  status('Verifying')
+  let failure = typeof candidate === 'string' ? 'Pairing failed. Check the code and Tailscale.' : unavailable
+  try {
+    const keys: Credentials | null = typeof candidate === 'string'
+      ? await (await request('pair', { code: candidate })).json()
+      : candidate ?? state.credentials
+    if (!keys?.apiKey || !keys?.secret) throw Error()
+    failure = unavailable
+    const result = await index('stats/current', {}, keys)
+    if (id !== generation) return false
+    const total = result?.stats?.feedCountTotal
+    if (![true, 'true'].includes(result?.status) || !Number.isSafeInteger(total) || total < 0) {
+      failure = 'Podcast Index did not return valid statistics.'
+      throw Error()
+    }
+    if (candidate) {
+      failure = 'Could not save the credentials securely. Check device storage.'
+      await credentials({ apiKey: keys.apiKey, secret: keys.secret })
+    }
+    if (id !== generation) return false
+    status('Connected')
+    return true
+  } catch (err) {
+    if (id === generation)
+      status('Connection failed', (err as Error).message === rejected ? rejected : failure)
+    return false
+  }
+}
+
+export async function forgetPodcast() {
+  ++generation
+  try {
+    await credentials(null)
+    status('Not configured')
+  } catch {
+    status('Connection failed', 'Could not remove credentials. Check device storage.')
+  }
+}
+
+export function monitorPodcast() {
+  const recheck = () => {
+    if (state.credentials && state.podcastStatus !== 'Connected') void verifyPodcast()
+  }
+  window.addEventListener('online', recheck)
+  window.addEventListener('offline', () => {
+    if (state.podcastStatus === 'Connected') status('Connection failed', unavailable)
+  })
+  // If the direct request failed before the private proxy became available,
+  // retry once when that route comes back.
+  let retried = false
+  window.addEventListener('soundkeep-online', () => {
+    if (!retried && state.podcastDetail === unavailable) {
+      retried = true
+      recheck()
+    }
+  })
+  recheck()
+}
+
+async function index(path: string, params: Record<string, string> = {}, keys = state.credentials) {
+  const id = generation
   if (!keys) throw Error('Pair Podcast Index in Settings or paste an RSS address.')
   const date = String(Math.floor(Date.now() / 1000))
   const signature = await crypto.subtle.digest(
@@ -50,7 +124,16 @@ export async function index(path: string, params: Record<string, string> = {}) {
     ),
   }
   const endpoint = 'https://api.podcastindex.org/api/1.0/' + path + '?' + new URLSearchParams(params)
-  return (await remote(endpoint, 'index', auth)).json()
+  try {
+    const response = await remote(endpoint, 'index', auth)
+    if (response.status !== 200) throw Error(unavailable)
+    return await response.json()
+  } catch (err) {
+    if (path !== 'stats/current' && id === generation && keys === state.credentials &&
+        state.podcastStatus !== 'Verifying' && (err as Error).message === rejected)
+      status('Connection failed', rejected)
+    throw err
+  }
 }
 const clean = (str: string) =>
   String(str || '')

@@ -55,12 +55,12 @@ import {
 import {
   savedItems,
   collectionFile,
-  importFile,
+  reviewFile,
   saveJson,
-  appendFile,
   favoritesFile,
   unique,
 } from './transfer'
+import { ReviewChanges } from './review'
 
 function resolve(target: Target): Entry | undefined {
   const clip = target.kind === 'clip' ? get<Clip>('clip:' + target.id) : undefined
@@ -100,9 +100,9 @@ export function Transfer({
           if (!f) return
           try {
             const json = await f.text()
-            if (append.current) saveJson(appendFile(json, bundle()), 'soundkeep-merged')
-            else importFile(json)
-            sheet(null)
+            const plan = reviewFile(json, append.current ? bundle() : undefined)
+            sheet(<ReviewChanges title={append.current ? 'Append to JSON' : 'Import JSON'}
+              source="file" {...plan} />)
           } catch (err) {
             toast(err)
           }
